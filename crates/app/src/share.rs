@@ -406,6 +406,75 @@ pub fn client() -> Result<reqwest::Client> {
         .context("building the local-network HTTP client")
 }
 
+/// How large a piece of a track goes in one frame through the relay.
+const UPLOAD_PIECE: usize = 64 * 1024;
+
+/// The relay's own address as HTTP: where `GET /via/<peer>/t/<track>` goes.
+pub fn relay_http(relay_url: &str) -> String {
+    let base = relay_url.trim_end_matches('/');
+    if let Some(rest) = base.strip_prefix("wss://") {
+        format!("https://{rest}")
+    } else if let Some(rest) = base.strip_prefix("ws://") {
+        format!("http://{rest}")
+    } else {
+        base.to_string()
+    }
+}
+
+/// Sends one of this device's tracks to the relay, which passes it on to the
+/// peer that asked; see `ymsync_proto::ServerMsg::Upload`. A connection of its
+/// own, so a track on its way does not hold up the room's clock frames.
+pub async fn upload_to_relay(
+    relay_url: &str,
+    token: &str,
+    request: u64,
+    track: std::result::Result<(Bytes, String), String>,
+) -> Result<()> {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let (mut ws, _) = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio_tungstenite::connect_async(relay_url),
+    )
+    .await
+    .context("релей не ответил")?
+    .context("подключение к релею для передачи трека")?;
+
+    let (len, digest, error) = match &track {
+        Ok((data, digest)) => (data.len() as u64, digest.clone(), None),
+        Err(err) => (0, String::new(), Some(err.clone())),
+    };
+    let hello = ymsync_proto::ClientMsg::Upload {
+        token: token.to_string(),
+        request,
+        len,
+        digest,
+        error,
+    };
+    ws.send(Message::text(serde_json::to_string(&hello)?)).await?;
+    if let Ok((data, _)) = &track {
+        let mut at = 0;
+        while at < data.len() {
+            let end = (at + UPLOAD_PIECE).min(data.len());
+            ws.send(Message::binary(data.slice(at..end))).await?;
+            at = end;
+        }
+    }
+    // The relay closes once it has passed everything on; waiting for that,
+    // rather than dropping the socket, keeps the tail of the track from being
+    // cut off by a reset.
+    let _ = tokio::time::timeout(Duration::from_secs(60), async {
+        while let Some(frame) = ws.next().await {
+            if frame.is_err() {
+                break;
+            }
+        }
+    })
+    .await;
+    Ok(())
+}
+
 /// Pulls one track from a peer.
 ///
 /// The digest the peer sends is checked against the bytes that arrive, so a

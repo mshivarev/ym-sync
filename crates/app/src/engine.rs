@@ -456,6 +456,7 @@ pub async fn spawn(cfg: &Config, wiring: Wiring) -> Result<Handle> {
         },
         relinking: None,
         over_internet: relay_url.starts_with("wss://"),
+        relay_url: relay_url.clone(),
         fresh_link: false,
         resume_after_relink: false,
         snapshots,
@@ -478,6 +479,7 @@ pub async fn spawn(cfg: &Config, wiring: Wiring) -> Result<Handle> {
 enum Internal {
     /// The relay is reachable again, over this new connection.
     Relinked {
+        url: String,
         link: Link,
         events: mpsc::UnboundedReceiver<Event>,
     },
@@ -759,6 +761,9 @@ struct Engine {
     relink: RelinkParams,
     /// The room is reached over the internet (`wss://`), not the local network.
     over_internet: bool,
+    /// The relay this engine is connected to now; tracks travel through it
+    /// when a peer cannot be reached directly.
+    relay_url: String,
     /// The task dialling the relay while the connection is down.
     relinking: Option<JoinHandle<()>>,
     /// The next room state comes over a new connection and is taken as it is:
@@ -818,8 +823,9 @@ impl Engine {
                 },
 
                 message = internal_rx.recv() => match message {
-                    Some(Internal::Relinked { link, events: fresh }) => {
+                    Some(Internal::Relinked { url, link, events: fresh }) => {
                         events = Some(fresh);
+                        self.relay_url = url;
                         self.relinked(link);
                     }
                     Some(Internal::RelinkFailed(err)) => {
@@ -884,7 +890,7 @@ impl Engine {
                     match Link::connect(&url, &room, &token, &name, probe_every).await {
                         Ok((link, events)) => {
                             tracing::info!(%url, "reconnected to the relay");
-                            let _ = tx.send(Internal::Relinked { link, events });
+                            let _ = tx.send(Internal::Relinked { url, link, events });
                             return;
                         }
                         Err(err) => {
@@ -1340,16 +1346,53 @@ impl Engine {
     /// point — having already missed the cache — cannot match it. In the small
     /// window after an eviction it can, and then our own file server answers 404
     /// and the fetch moves on, which costs one request on loopback.
+    /// Where a track can be pulled from: neighbours on this network directly,
+    /// then anybody at all through the relay — which is the only way to reach
+    /// a peer over the internet, or for such a peer to reach anybody.
     fn peers_with(&self, track_id: &str) -> Vec<String> {
-        // Over the internet the others' file servers are out of reach.
-        if self.over_internet {
-            return Vec::new();
+        let me = self.link.you();
+        let base = share::relay_http(&self.relay_url);
+        let mut direct = Vec::new();
+        let mut through_relay = Vec::new();
+        for share in self.shares.iter().filter(|share| share.tracks.iter().any(|id| id == track_id)) {
+            if !share.endpoint.is_empty() && !self.over_internet {
+                direct.push(share.endpoint.clone());
+            }
+            if self.link.carries_files() && share.peer != me {
+                through_relay.push(format!("{base}/via/{}", share.peer));
+            }
         }
-        self.shares
-            .iter()
-            .filter(|share| share.tracks.iter().any(|id| id == track_id))
-            .map(|share| share.endpoint.clone())
-            .collect()
+        direct.extend(through_relay);
+        direct
+    }
+
+    /// Somebody wants one of this device's tracks through the relay: send it,
+    /// from memory or off the disk, on a connection of its own.
+    fn upload(&self, request: u64, track_id: String) {
+        let sharing = self.share_port.is_some();
+        let hot = self.hot.clone();
+        let cache = Arc::clone(&self.cache);
+        let url = self.relay_url.clone();
+        let token = self.room_token.clone();
+        tokio::spawn(async move {
+            let track = if !sharing {
+                Err("раздача выключена".to_string())
+            } else if let Some(found) = hot.get(&track_id) {
+                Ok(found)
+            } else {
+                let id = track_id.clone();
+                tokio::task::spawn_blocking(move || {
+                    let data = cache.read(&id).map_err(|err| format!("{err:#}"))?;
+                    let digest = cache.digest(&id).unwrap_or_default();
+                    Ok::<_, String>((data, digest))
+                })
+                .await
+                .unwrap_or_else(|err| Err(err.to_string()))
+            };
+            if let Err(err) = share::upload_to_relay(&url, &token, request, track).await {
+                debug!(track = %track_id, "sending a track through the relay failed: {err:#}");
+            }
+        });
     }
 
     /// Whether this track is still in its cool-down after a failure that may pass.
@@ -1958,6 +2001,8 @@ impl Engine {
             Event::Roster { peers } => {
                 self.roster = peers;
             }
+
+            Event::Upload { request, track_id } => self.upload(request, track_id),
 
             Event::Shares { peers } => {
                 // A track that was being sat out because this account cannot play

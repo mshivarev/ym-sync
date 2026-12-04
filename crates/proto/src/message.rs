@@ -25,6 +25,14 @@ use serde::{Deserialize, Serialize};
 ///   [`Command::SetShuffle`] are room-wide modes carried in [`PlaybackState`],
 ///   and every peer has a name — given in the hello, changed with
 ///   [`ClientMsg::SetName`] — that the relay lists in [`ServerMsg::Roster`].
+///
+/// Within 6, and without breaking older peers: tracks can travel through the
+/// relay. A peer that says [`ClientMsg::Hello::uploads`] may be sent
+/// [`ServerMsg::Upload`] and answers on a connection of its own that starts
+/// with [`ClientMsg::Upload`]; a relay that says
+/// [`ServerMsg::Welcome::carries_files`] answers `GET /via/<peer>/t/<track>`
+/// with that peer's track. This is what lets a room reached over the internet
+/// share tracks at all, since its peers have no network in common.
 pub const PROTOCOL_VERSION: u16 = 6;
 
 /// What happens when a track ends. A room-wide setting, like the queue itself.
@@ -227,6 +235,27 @@ pub enum ClientMsg {
         /// it. Peers that do not are not waited for.
         #[serde(default)]
         reports_ready: bool,
+        /// This peer can send its tracks through the relay: see
+        /// [`ServerMsg::Upload`].
+        #[serde(default)]
+        uploads: bool,
+        /// This peer reached the relay over the internet. Nobody shares a
+        /// network with it, so its tracks are offered through the relay only.
+        #[serde(default)]
+        remote: bool,
+    },
+    /// The first and only text frame of an upload connection: the track asked
+    /// for in [`ServerMsg::Upload`] follows as binary frames, `len` bytes in
+    /// all. With `error`, nothing follows.
+    Upload {
+        token: String,
+        request: u64,
+        #[serde(default)]
+        len: u64,
+        #[serde(default)]
+        digest: String,
+        #[serde(default)]
+        error: Option<String>,
     },
     /// The track the room is waiting on is loaded here and can start.
     Ready {
@@ -272,6 +301,15 @@ pub enum ServerMsg {
         /// sent no such thing.
         #[serde(default)]
         waits_for_ready: bool,
+        /// The relay passes tracks between peers: `GET /via/<peer>/t/<track>`.
+        #[serde(default)]
+        carries_files: bool,
+    },
+    /// Somebody wants this track from you, through the relay. Answer on a new
+    /// connection that opens with [`ClientMsg::Upload`] for `request`.
+    Upload {
+        request: u64,
+        track_id: String,
     },
     /// Everybody in the room, by name. Broadcast whenever somebody joins, leaves
     /// or renames themselves.
@@ -338,6 +376,11 @@ pub enum Event {
     /// Who is in the room.
     Roster {
         peers: Vec<RosterEntry>,
+    },
+    /// A track of ours is wanted through the relay; see [`ServerMsg::Upload`].
+    Upload {
+        request: u64,
+        track_id: String,
     },
     Error {
         code: String,

@@ -88,6 +88,8 @@ impl Relay {
                 client: "integration".to_string(),
                 name: name.to_string(),
                 reports_ready,
+                uploads: false,
+                remote: false,
             },
         )
         .await;
@@ -312,6 +314,8 @@ async fn a_protocol_mismatch_is_reported() {
             client: "integration".to_string(),
             name: String::new(),
             reports_ready: false,
+            uploads: false,
+            remote: false,
         },
     )
     .await;
@@ -846,6 +850,8 @@ async fn an_embedded_relay_serves_an_ordinary_client() {
             client: "integration".to_string(),
             name: String::new(),
             reports_ready: false,
+            uploads: false,
+            remote: false,
         },
     )
     .await;

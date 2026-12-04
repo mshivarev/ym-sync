@@ -90,6 +90,8 @@ pub struct Link {
     /// The relay holds new tracks until the room is ready, and wants to hear
     /// when this peer is.
     waits_for_ready: bool,
+    /// The relay passes tracks between peers: `GET /via/<peer>/t/<track>`.
+    carries_files: bool,
     tasks: Vec<JoinHandle<()>>,
 }
 
@@ -123,6 +125,10 @@ impl Link {
                 client: client_name(),
                 name: name.to_string(),
                 reports_ready: true,
+                uploads: true,
+                // Over the internet nobody shares a network with this peer;
+                // its tracks go through the relay instead.
+                remote: relay.starts_with("wss://"),
             },
         )
         .await?;
@@ -135,13 +141,14 @@ impl Link {
         // feeder has left never changes it again.
         let mut replay: Vec<ServerMsg> = Vec::new();
 
-        let (peers_at_join, you, waits_for_ready) = loop {
+        let (peers_at_join, you, waits_for_ready, carries_files) = loop {
             match next_server_msg(&mut read, HANDSHAKE_TIMEOUT).await? {
                 ServerMsg::Welcome {
                     protocol,
                     peers,
                     you,
                     waits_for_ready,
+                    carries_files,
                     ..
                 } => {
                     if protocol != PROTOCOL_VERSION {
@@ -150,7 +157,7 @@ impl Link {
                              на {PROTOCOL_VERSION}: обновите обе стороны"
                         );
                     }
-                    break (peers, you, waits_for_ready);
+                    break (peers, you, waits_for_ready, carries_files);
                 }
                 ServerMsg::Error { code, message } => {
                     bail!("релей отказал в подключении ({code}): {message}")
@@ -237,6 +244,7 @@ impl Link {
                 peers_at_join,
                 you,
                 waits_for_ready,
+                carries_files,
                 tasks: vec![writer, reader, prober],
             },
             event_rx,
@@ -259,6 +267,11 @@ impl Link {
     /// Whether the relay waits for [`Link::report_ready`] before starting a track.
     pub fn waits_for_ready(&self) -> bool {
         self.waits_for_ready
+    }
+
+    /// Whether the relay can pass tracks between peers.
+    pub fn carries_files(&self) -> bool {
+        self.carries_files
     }
 
     /// Tells the relay the track it is holding is loaded here.
@@ -378,6 +391,7 @@ fn as_event(msg: ServerMsg) -> Option<Event> {
         ServerMsg::Station { id, yours } => Some(Event::Station { id, yours }),
         ServerMsg::Shares { peers } => Some(Event::Shares { peers }),
         ServerMsg::Roster { peers } => Some(Event::Roster { peers }),
+        ServerMsg::Upload { request, track_id } => Some(Event::Upload { request, track_id }),
         ServerMsg::Error { code, message } => Some(Event::Error { code, message }),
         // Handled where the connection is set up, and meaningless afterwards.
         ServerMsg::Welcome { .. } | ServerMsg::TimeRes { .. } => None,

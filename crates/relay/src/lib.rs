@@ -37,7 +37,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::{Mutex, mpsc, watch};
+use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, info, warn};
@@ -344,6 +344,7 @@ async fn accept_loop(
     shutdown: watch::Receiver<bool>,
 ) {
     let next_id = AtomicU64::new(1);
+    let carrier = Arc::new(Carrier::default());
     loop {
         let (stream, addr) = match listener.accept().await {
             Ok(pair) => pair,
@@ -355,12 +356,13 @@ async fn accept_loop(
         let id = next_id.fetch_add(1, Ordering::Relaxed);
         let rooms = Arc::clone(&rooms);
         let token = Arc::clone(&token);
+        let carrier = Arc::clone(&carrier);
         let mut shutdown = shutdown.clone();
         tokio::spawn(async move {
             // A connection would outlive the accept loop, so each one watches
             // for the shutdown itself.
             let served = tokio::select! {
-                result = serve(stream, addr, id, rooms, token) => result,
+                result = serve(stream, addr, id, rooms, token, carrier) => result,
                 _ = shutdown.changed() => Ok(()),
             };
             if let Err(err) = served {
@@ -379,6 +381,11 @@ struct Peer {
     share: Option<PeerShare>,
     /// The listener's chosen name, as the room's list shows it.
     name: String,
+    /// Can send its tracks through the relay; see [`carry`].
+    uploads: bool,
+    /// Came in over the internet: its file server is out of everybody's reach,
+    /// so it is offered with no direct endpoint.
+    remote: bool,
 }
 
 /// Writes who queued them onto the tracks a command brings.
@@ -1030,10 +1037,19 @@ async fn serve(
     id: u64,
     rooms: Rooms,
     token: Arc<String>,
+    carrier: Arc<Carrier>,
 ) -> Result<()> {
     // Nagle would add tens of milliseconds to the small, latency-critical state
     // and clock frames.
     let _ = stream.set_nodelay(true);
+
+    // A plain request for a track, rather than a player arriving.
+    if let Some(head) = peek_head(&stream).await
+        && !head.upgrade
+        && head.path.starts_with("/via/")
+    {
+        return carry(stream, head, &rooms, &token, &carrier).await;
+    }
 
     let ws = tokio_tungstenite::accept_async(stream)
         .await
@@ -1050,7 +1066,39 @@ async fn serve(
         let _ = ws_tx.close().await;
     });
 
-    let result = session(&mut ws_rx, &tx, id, addr, &rooms, &token).await;
+    let first = match tokio::time::timeout(HELLO_TIMEOUT, next_client_msg(&mut ws_rx)).await {
+        Err(_) => {
+            reject(&tx, "timeout", "no hello within 10s");
+            None
+        }
+        Ok(first) => first,
+    };
+    let result = match first {
+        None => Ok(()),
+        // A peer answering a request for one of its tracks: the connection is
+        // handed to that request, which reads the track off it.
+        Some(ClientMsg::Upload {
+            token: given,
+            request,
+            len,
+            digest,
+            error,
+        }) => {
+            if secret_eq(&token, &given)
+                && let Some(waiter) = carrier.waiting.lock().await.remove(&request)
+            {
+                let _ = waiter.send(Arrival {
+                    len,
+                    digest,
+                    error,
+                    frames: ws_rx,
+                    _open: tx.clone(),
+                });
+            }
+            Ok(())
+        }
+        Some(hello) => session(hello, &mut ws_rx, &tx, id, addr, &rooms, &token).await,
+    };
 
     // Dropping our sender ends the writer loop once everything queued (an error
     // frame, a peer notification) has actually been flushed.
@@ -1060,6 +1108,7 @@ async fn serve(
 }
 
 async fn session(
+    hello: ClientMsg,
     ws_rx: &mut WsRead,
     tx: &mpsc::UnboundedSender<Message>,
     id: u64,
@@ -1067,16 +1116,7 @@ async fn session(
     rooms: &Rooms,
     token: &str,
 ) -> Result<()> {
-    let hello = match tokio::time::timeout(HELLO_TIMEOUT, next_client_msg(ws_rx)).await {
-        Err(_) => {
-            reject(tx, "timeout", "no hello within 10s");
-            return Ok(());
-        }
-        Ok(None) => return Ok(()),
-        Ok(Some(msg)) => msg,
-    };
-
-    let (room_name, client, name, reports_ready) = match hello {
+    let (room_name, client, name, reports_ready, uploads, remote) = match hello {
         ClientMsg::Hello {
             protocol,
             room,
@@ -1084,6 +1124,8 @@ async fn session(
             client,
             name,
             reports_ready,
+            uploads,
+            remote,
         } => {
             if protocol != PROTOCOL_VERSION {
                 reject(
@@ -1102,7 +1144,7 @@ async fn session(
                 reject(tx, "bad_room", "room must be 1..=64 characters");
                 return Ok(());
             }
-            (room, client, clean_name(&name), reports_ready)
+            (room, client, clean_name(&name), reports_ready, uploads, remote)
         }
         _ => {
             reject(tx, "expected_hello", "first message must be hello");
@@ -1121,6 +1163,8 @@ async fn session(
                 tx: tx.clone(),
                 share: None,
                 name,
+                uploads,
+                remote,
             },
         );
         // Someone is listening again, so the room is no longer up for reaping.
@@ -1147,6 +1191,7 @@ async fn session(
             peers,
             you: id,
             waits_for_ready: true,
+            carries_files: true,
         }));
         // Everybody, the newcomer included, gets the list with the newcomer in it.
         room.publish_roster();
@@ -1315,9 +1360,12 @@ async fn pump(
                 let Some(room) = guard.get_mut(room_name) else {
                     continue;
                 };
+                let remote = room.peers.get(&id).is_some_and(|peer| peer.remote);
                 let offer = port.map(|port| PeerShare {
                     peer: id,
-                    endpoint: endpoint_for(addr, port),
+                    // Nobody can reach a peer on the internet directly; its
+                    // tracks go through the relay.
+                    endpoint: if remote { String::new() } else { endpoint_for(addr, port) },
                     tracks,
                 });
                 let Some(peer) = room.peers.get_mut(&id) else {
@@ -1366,8 +1414,201 @@ async fn pump(
             ClientMsg::Hello { .. } => {
                 debug!(peer = id, "ignoring duplicate hello");
             }
+            ClientMsg::Upload { .. } => {
+                debug!(peer = id, "ignoring an upload on a player connection");
+            }
         }
     }
+}
+
+// ---------- tracks through the relay ----------
+
+/// How long a request for a track waits for its owner to start sending.
+const UPLOAD_WAIT: Duration = Duration::from_secs(20);
+
+/// How long a transfer may stall between two pieces before it is given up.
+const UPLOAD_STALL: Duration = Duration::from_secs(30);
+
+/// The longest request head read for `GET /via/…`; it is one line and a few
+/// headers.
+const MAX_HTTP_HEAD: usize = 8 * 1024;
+
+/// Requests waiting for the peer that owns the track to connect and send it.
+#[derive(Default)]
+struct Carrier {
+    waiting: Mutex<HashMap<u64, oneshot::Sender<Arrival>>>,
+    next: AtomicU64,
+}
+
+/// An upload connection, handed to the request it answers.
+struct Arrival {
+    len: u64,
+    digest: String,
+    error: Option<String>,
+    frames: WsRead,
+    /// Keeps the connection's writer — and so the connection — open until the
+    /// transfer is over.
+    _open: mpsc::UnboundedSender<Message>,
+}
+
+/// The parts of an HTTP request head that matter here.
+struct HttpHead {
+    len: usize,
+    method: String,
+    path: String,
+    token: Option<String>,
+    upgrade: bool,
+}
+
+/// Looks at what a new connection starts with, without taking it off the
+/// socket: a WebSocket handshake goes on to tungstenite untouched.
+async fn peek_head(stream: &TcpStream) -> Option<HttpHead> {
+    let mut buf = vec![0u8; MAX_HTTP_HEAD];
+    let deadline = tokio::time::Instant::now() + HELLO_TIMEOUT;
+    loop {
+        let n = tokio::time::timeout_at(deadline, stream.peek(&mut buf)).await.ok()?.ok()?;
+        if n == 0 {
+            return None;
+        }
+        if let Some(end) = buf[..n].windows(4).position(|w| w == b"\r\n\r\n") {
+            return parse_head(&buf[..end + 4]);
+        }
+        if n == buf.len() {
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+fn parse_head(head: &[u8]) -> Option<HttpHead> {
+    let text = std::str::from_utf8(head).ok()?;
+    let mut lines = text.split("\r\n");
+    let mut request = lines.next()?.split(' ');
+    let method = request.next()?.to_string();
+    let path = request.next()?.to_string();
+    let mut token = None;
+    let mut upgrade = false;
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else { continue };
+        let name = name.trim().to_ascii_lowercase();
+        let value = value.trim();
+        if name == "x-room-token" {
+            token = Some(value.to_string());
+        } else if name == "upgrade" && value.eq_ignore_ascii_case("websocket") {
+            upgrade = true;
+        }
+    }
+    Some(HttpHead {
+        len: head.len(),
+        method,
+        path,
+        token,
+        upgrade,
+    })
+}
+
+/// `/via/<peer>/t/<track>`, as the peer and the track.
+fn via_path(path: &str) -> Option<(u64, String)> {
+    let rest = path.strip_prefix("/via/")?;
+    let (peer, track) = rest.split_once("/t/")?;
+    let peer = peer.parse().ok()?;
+    let valid = !track.is_empty()
+        && track.len() <= 128
+        && track.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    valid.then(|| (peer, track.to_string()))
+}
+
+/// Answers `GET /via/<peer>/t/<track>`: asks that peer for the track and passes
+/// it on as it arrives, never holding more than a piece of it.
+///
+/// This is how peers with no network in common — reaching a room over the
+/// internet — still get each other's tracks. The room's secret is required,
+/// as on a peer's own file server.
+async fn carry(
+    mut stream: TcpStream,
+    head: HttpHead,
+    rooms: &Rooms,
+    token: &str,
+    carrier: &Carrier,
+) -> Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut consumed = vec![0u8; head.len];
+    stream.read_exact(&mut consumed).await?;
+
+    async fn status(stream: &mut TcpStream, code: u16, reason: &str) -> Result<()> {
+        let text = format!(
+            "HTTP/1.1 {code} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(text.as_bytes()).await?;
+        let _ = stream.shutdown().await;
+        Ok(())
+    }
+
+    if head.method != "GET" {
+        return status(&mut stream, 405, "Method Not Allowed").await;
+    }
+    if !head.token.as_deref().is_some_and(|given| secret_eq(token, given)) {
+        return status(&mut stream, 401, "Unauthorized").await;
+    }
+    let Some((owner, track_id)) = via_path(&head.path) else {
+        return status(&mut stream, 404, "Not Found").await;
+    };
+
+    let target = {
+        let guard = rooms.lock().await;
+        guard
+            .values()
+            .find_map(|room| room.peers.get(&owner))
+            .filter(|peer| peer.uploads)
+            .map(|peer| peer.tx.clone())
+    };
+    let Some(target) = target else {
+        return status(&mut stream, 404, "Not Found").await;
+    };
+
+    let request = carrier.next.fetch_add(1, Ordering::Relaxed) + 1;
+    let (send, arrived) = oneshot::channel();
+    carrier.waiting.lock().await.insert(request, send);
+    let _ = target.send(encode(&ServerMsg::Upload {
+        request,
+        track_id: track_id.clone(),
+    }));
+    let arrival = match tokio::time::timeout(UPLOAD_WAIT, arrived).await {
+        Ok(Ok(arrival)) => arrival,
+        _ => {
+            carrier.waiting.lock().await.remove(&request);
+            return status(&mut stream, 504, "Gateway Timeout").await;
+        }
+    };
+    if arrival.error.is_some() || arrival.len == 0 {
+        return status(&mut stream, 404, "Not Found").await;
+    }
+
+    let mut head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: {}\r\n",
+        arrival.len
+    );
+    if !arrival.digest.is_empty() {
+        head.push_str(&format!("x-track-digest: {}\r\n", arrival.digest));
+    }
+    head.push_str("Connection: close\r\n\r\n");
+    stream.write_all(head.as_bytes()).await?;
+
+    let mut frames = arrival.frames;
+    let mut sent = 0u64;
+    while sent < arrival.len {
+        match tokio::time::timeout(UPLOAD_STALL, frames.next()).await {
+            Ok(Some(Ok(Message::Binary(piece)))) => {
+                stream.write_all(&piece).await?;
+                sent += piece.len() as u64;
+            }
+            Ok(Some(Ok(Message::Close(_)) | Err(_))) | Ok(None) | Err(_) => break,
+            Ok(Some(Ok(_))) => {}
+        }
+    }
+    debug!(owner, track = %track_id, sent, of = arrival.len, "carried a track");
+    let _ = stream.shutdown().await;
+    Ok(())
 }
 
 /// Reads until the next decodable [`ClientMsg`], skipping frames we do not use.
@@ -2075,6 +2316,8 @@ mod tests {
                 tracks: tracks.iter().map(|t| t.to_string()).collect(),
             }),
             name: String::new(),
+            uploads: false,
+            remote: false,
         }
     }
 
@@ -2083,7 +2326,7 @@ mod tests {
         let (tx, _rx) = mpsc::unbounded_channel();
         let mut room = Room::default();
         room.peers.insert(1, peer_offering(1, &["10", "11"]));
-        room.peers.insert(2, Peer { tx, share: None, name: String::new() });
+        room.peers.insert(2, Peer { tx, share: None, name: String::new(), uploads: false, remote: false });
 
         let shares = room.shares();
         assert_eq!(shares.len(), 1, "a peer with no cache offers nothing");
@@ -2130,7 +2373,7 @@ mod tests {
             let room = guard.get_mut("home").unwrap();
             for id in 1..=3 {
                 let (tx, _rx) = mpsc::unbounded_channel();
-                room.peers.insert(id, Peer { tx, share: None, name: String::new() });
+                room.peers.insert(id, Peer { tx, share: None, name: String::new(), uploads: false, remote: false });
             }
         }
         let list = room_list(&rooms).await;

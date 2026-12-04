@@ -463,7 +463,7 @@ fn ignore_missing(err: std::io::Error) -> std::io::Result<()> {
 /// Not a security measure — the room already shares a secret — but it turns a
 /// file that went bad on one machine into a clear error on another, instead of a
 /// track that plays as noise.
-pub(crate) fn digest_of(data: &[u8]) -> String {
+pub fn digest_of(data: &[u8]) -> String {
     let mut hasher = Md5::new();
     hasher.update(data);
     hex::encode(hasher.finalize())
