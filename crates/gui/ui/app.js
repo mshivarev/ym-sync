@@ -2431,7 +2431,8 @@ async function enter(button, host) {
     roomName = ui.room.value;
     setConnected(true);
     render(snapshot);
-    showView("home");
+    // Whoever hosts stays here: this is where the address to hand out appears.
+    if (!host) showView("home");
   } else {
     setConnected(false);
   }
