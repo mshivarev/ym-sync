@@ -2018,6 +2018,35 @@ body.queue-dragging * {
   color: var(--bad);
 }
 
+.ts-account {
+  display: grid;
+  gap: 10px;
+  margin: 4px 0 8px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--surface-2);
+  font-size: 13px;
+}
+
+.ts-account.ready {
+  color: var(--good);
+}
+
+.ts-account.needs_login,
+.ts-account.stopped,
+.ts-account.waiting {
+  color: var(--warn);
+}
+
+.ts-account.not_installed,
+.ts-account.not_running {
+  color: var(--dim);
+}
+
+.ts-account .row {
+  gap: 8px;
+}
+
 /* ---------- dropping files, editing a track ---------- */
 
 .drop-overlay {

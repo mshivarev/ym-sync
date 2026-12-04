@@ -402,6 +402,13 @@
               <input id="internet-on" type="checkbox" />
               <span>пускать и из интернета — через Tailscale Funnel</span>
             </label>
+            <div id="ts-account" class="ts-account hidden">
+              <span id="ts-text"></span>
+              <div class="row">
+                <button type="button" id="ts-action" class="btn primary small hidden"></button>
+                <button type="button" id="ts-cancel" class="btn small hidden">Отмена</button>
+              </div>
+            </div>
             <p class="hint">Белый IP не нужен. Tailscale ставится только на этот ПК, остальным достаточно адреса <code>wss://…</code>, который появится здесь. Треки, которых нет в Яндексе, участники передают друг другу через этот ПК.</p>
             <div class="row">
               <button id="host" class="btn">Хостить</button>

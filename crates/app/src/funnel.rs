@@ -15,7 +15,7 @@
 //! for something else on 443 is left alone.
 
 use std::io::{BufRead, BufReader, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 
@@ -42,9 +42,133 @@ pub enum FunnelState {
     Stopped,
 }
 
-pub struct Funnel {
+/// A `tailscale` command running in the background, its output read line by
+/// line into a state the window can show.
+struct Watched<S> {
     child: Arc<Mutex<Option<Child>>>,
-    state: watch::Receiver<FunnelState>,
+    state: watch::Receiver<S>,
+}
+
+/// What to make of a command's output, and of its end.
+struct Reading<S> {
+    line: fn(&str) -> Option<S>,
+    /// The process ended by itself: what it said last, and its exit code.
+    exit: fn(&str, Option<i32>) -> S,
+    /// It could not even start.
+    spawn_error: fn(String) -> S,
+}
+
+fn run_watched<S: Clone + Send + Sync + 'static>(
+    binary: &Path,
+    args: &[String],
+    initial: S,
+    reading: Reading<S>,
+) -> Watched<S> {
+    let (tx, rx) = watch::channel(initial);
+    let child = Arc::new(Mutex::new(None));
+
+    let mut command = Command::new(binary);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // No console window flashing up behind the app.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut spawned = match command.spawn() {
+        Ok(spawned) => spawned,
+        Err(err) => {
+            let _ = tx.send((reading.spawn_error)(err.to_string()));
+            return Watched { child, state: rx };
+        }
+    };
+
+    let tx = Arc::new(tx);
+    let tail: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let on_line = reading.line;
+    let readers: Vec<std::thread::JoinHandle<()>> = [
+        spawned.stdout.take().map(|out| Box::new(out) as Box<dyn Read + Send>),
+        spawned.stderr.take().map(|err| Box::new(err) as Box<dyn Read + Send>),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|stream| {
+        let tx = Arc::clone(&tx);
+        let tail = Arc::clone(&tail);
+        std::thread::spawn(move || {
+            for line in BufReader::new(stream).lines().map_while(Result::ok) {
+                tracing::debug!(target: "tailscale", "{line}");
+                if let Some(state) = on_line(&line) {
+                    let _ = tx.send(state);
+                } else if !line.trim().is_empty()
+                    && let Ok(mut tail) = tail.lock()
+                {
+                    tail.push(line.trim().to_string());
+                    if tail.len() > 6 {
+                        tail.remove(0);
+                    }
+                }
+            }
+        })
+    })
+    .collect();
+
+    *child.lock().expect("tailscale mutex") = Some(spawned);
+
+    // When the process ends, say how — unless it was told to.
+    let watched = Arc::clone(&child);
+    let on_exit = reading.exit;
+    std::thread::spawn(move || {
+        for reader in readers {
+            let _ = reader.join();
+        }
+        let status = match watched.lock().expect("tailscale mutex").take() {
+            // Stopped on purpose: `stop` took the child away.
+            None => return,
+            Some(mut child) => child.wait().ok(),
+        };
+        let said = tail.lock().map(|tail| tail.join(" ")).unwrap_or_default();
+        let _ = tx.send(on_exit(&said, status.and_then(|s| s.code())));
+    });
+
+    Watched { child, state: rx }
+}
+
+impl<S: Clone> Watched<S> {
+    fn stop(&self) {
+        if let Some(mut child) = self.child.lock().expect("tailscale mutex").take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl<S> Drop for Watched<S> {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = self.child.lock()
+            && let Some(mut child) = slot.take()
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn not_installed<S>(make: impl FnOnce(String, Option<String>) -> S) -> S {
+    make(
+        "Tailscale не установлен — поставьте его, затем войдите здесь же".to_string(),
+        Some(DOWNLOAD_URL.to_string()),
+    )
+}
+
+pub struct Funnel {
+    inner: Watched<FunnelState>,
 }
 
 impl Funnel {
@@ -58,112 +182,196 @@ impl Funnel {
 
     /// [`Funnel::start`] with the `tailscale` to run given, for tests.
     fn start_with(binary: Option<PathBuf>, local_port: u16) -> Self {
-        let (tx, rx) = watch::channel(FunnelState::Starting);
-        let child = Arc::new(Mutex::new(None));
         let Some(binary) = binary else {
-            let _ = tx.send(FunnelState::Failed {
-                message: "Tailscale не установлен — поставьте его и войдите в аккаунт".to_string(),
-                help: Some(DOWNLOAD_URL.to_string()),
-            });
-            return Self { child, state: rx };
+            let (_, state) = watch::channel(not_installed(|message, help| FunnelState::Failed { message, help }));
+            return Self {
+                inner: Watched {
+                    child: Arc::new(Mutex::new(None)),
+                    state,
+                },
+            };
         };
-
-        let mut command = Command::new(&binary);
-        command
-            .arg("funnel")
-            .arg(format!("--https={PUBLIC_PORT}"))
-            .arg(format!("http://127.0.0.1:{local_port}"))
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            // No console window flashing up behind the app.
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            command.creation_flags(CREATE_NO_WINDOW);
-        }
-
-        let mut spawned = match command.spawn() {
-            Ok(spawned) => spawned,
-            Err(err) => {
-                let _ = tx.send(FunnelState::Failed {
+        let args = [
+            "funnel".to_string(),
+            format!("--https={PUBLIC_PORT}"),
+            format!("http://127.0.0.1:{local_port}"),
+        ];
+        let inner = run_watched(
+            &binary,
+            &args,
+            FunnelState::Starting,
+            Reading {
+                line: read_line,
+                exit: failure,
+                spawn_error: |err| FunnelState::Failed {
                     message: format!("не удалось запустить Tailscale: {err}"),
                     help: Some(DOWNLOAD_URL.to_string()),
-                });
-                return Self { child, state: rx };
-            }
-        };
-
-        let tx = Arc::new(tx);
-        let tail: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-        let readers: Vec<std::thread::JoinHandle<()>> = [
-            spawned.stdout.take().map(|out| Box::new(out) as Box<dyn Read + Send>),
-            spawned.stderr.take().map(|err| Box::new(err) as Box<dyn Read + Send>),
-        ]
-        .into_iter()
-        .flatten()
-        .map(|stream| {
-            let tx = Arc::clone(&tx);
-            let tail = Arc::clone(&tail);
-            std::thread::spawn(move || {
-                for line in BufReader::new(stream).lines().map_while(Result::ok) {
-                    tracing::debug!(target: "funnel", "{line}");
-                    if let Some(state) = read_line(&line) {
-                        let _ = tx.send(state);
-                    } else if !line.trim().is_empty()
-                        && let Ok(mut tail) = tail.lock()
-                    {
-                        tail.push(line.trim().to_string());
-                        if tail.len() > 6 {
-                            tail.remove(0);
-                        }
-                    }
-                }
-            })
-        })
-        .collect();
-
-        *child.lock().expect("funnel mutex") = Some(spawned);
-
-        // When the process ends, say why — unless it was told to.
-        let watched = Arc::clone(&child);
-        std::thread::spawn(move || {
-            for reader in readers {
-                let _ = reader.join();
-            }
-            let status = match watched.lock().expect("funnel mutex").as_mut() {
-                // Stopped on purpose: `stop` took the child away.
-                None => return,
-                Some(child) => child.wait().ok(),
-            };
-            let said = tail.lock().map(|tail| tail.join(" ")).unwrap_or_default();
-            let _ = tx.send(failure(&said, status.and_then(|s| s.code())));
-        });
-
-        Self { child, state: rx }
+                },
+            },
+        );
+        Self { inner }
     }
 
     pub fn state(&self) -> watch::Receiver<FunnelState> {
-        self.state.clone()
+        self.inner.state.clone()
     }
 
     pub fn current(&self) -> FunnelState {
-        self.state.borrow().clone()
+        self.inner.state.borrow().clone()
     }
 
     /// Closes the tunnel. The room stays up on the local network.
     pub fn stop(&self) {
-        if let Some(mut child) = self.child.lock().expect("funnel mutex").take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        self.inner.stop();
     }
 }
 
-impl Drop for Funnel {
-    fn drop(&mut self) {
-        self.stop();
+// ---------- the Tailscale account ----------
+
+/// Where this machine stands with Tailscale, for the line beside the switch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum Account {
+    NotInstalled { url: String },
+    /// Installed, but its background service is not running.
+    NotRunning,
+    /// Running, but nobody has signed in on this machine.
+    NeedsLogin,
+    /// Signed in, but switched off in Tailscale's own menu.
+    Stopped { login: String },
+    Ready { login: String },
+    Unknown { message: String },
+}
+
+/// Asks `tailscale status` where this machine stands. Blocking: a short
+/// command, but a command — call it off the window's thread.
+pub fn account() -> Account {
+    let Some(binary) = tailscale_binary() else {
+        return Account::NotInstalled {
+            url: DOWNLOAD_URL.to_string(),
+        };
+    };
+    let mut command = Command::new(binary);
+    command.args(["status", "--json"]).stdin(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    match command.output() {
+        Ok(output) => read_status(
+            &String::from_utf8_lossy(&output.stdout),
+            &String::from_utf8_lossy(&output.stderr),
+        ),
+        Err(err) => Account::Unknown {
+            message: format!("не удалось спросить Tailscale: {err}"),
+        },
+    }
+}
+
+/// `tailscale status --json`, or why it did not answer.
+fn read_status(stdout: &str, stderr: &str) -> Account {
+    let Ok(status) = serde_json::from_str::<serde_json::Value>(stdout) else {
+        let said = format!("{stdout} {stderr}").to_lowercase();
+        if said.contains("doesn't appear to be running") || said.contains("failed to connect") || said.contains("is tailscale running") {
+            return Account::NotRunning;
+        }
+        if said.contains("logged out") || said.contains("needslogin") {
+            return Account::NeedsLogin;
+        }
+        return Account::Unknown {
+            message: stderr.trim().chars().take(200).collect(),
+        };
+    };
+    let login = status["Self"]["UserID"]
+        .as_u64()
+        .map(|id| id.to_string())
+        .and_then(|id| status["User"][id.as_str()]["LoginName"].as_str().map(str::to_string))
+        .or_else(|| status["CurrentTailnet"]["Name"].as_str().map(str::to_string))
+        .unwrap_or_default();
+    match status["BackendState"].as_str().unwrap_or_default() {
+        "Running" => Account::Ready { login },
+        "Stopped" => Account::Stopped { login },
+        "NeedsLogin" | "NoState" | "NeedsMachineAuth" => Account::NeedsLogin,
+        other => Account::Unknown {
+            message: format!("Tailscale в состоянии «{other}»"),
+        },
+    }
+}
+
+/// How signing in is going.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum LoginState {
+    Starting,
+    /// The page to sign in — or sign up — on. The window opens it.
+    Waiting { url: String },
+    Done,
+    Failed { message: String, help: Option<String> },
+}
+
+/// Signing this machine in to Tailscale. A new account is made on the same
+/// page, by signing in with Google, Microsoft, GitHub or Apple: Tailscale has
+/// no separate sign-up.
+pub struct Login {
+    inner: Watched<LoginState>,
+}
+
+impl Login {
+    /// `tailscale login` when nobody is signed in; `tailscale up` when somebody
+    /// is but Tailscale was switched off.
+    pub fn start(switched_off: bool) -> Self {
+        Self::start_with(tailscale_binary(), switched_off)
+    }
+
+    fn start_with(binary: Option<PathBuf>, switched_off: bool) -> Self {
+        let Some(binary) = binary else {
+            let (_, state) = watch::channel(not_installed(|message, help| LoginState::Failed { message, help }));
+            return Self {
+                inner: Watched {
+                    child: Arc::new(Mutex::new(None)),
+                    state,
+                },
+            };
+        };
+        let args = [if switched_off { "up" } else { "login" }.to_string()];
+        let inner = run_watched(
+            &binary,
+            &args,
+            LoginState::Starting,
+            Reading {
+                line: |line| {
+                    let url = line
+                        .split_whitespace()
+                        .find(|word| word.starts_with("https://login.tailscale.com/"))?;
+                    Some(LoginState::Waiting { url: url.to_string() })
+                },
+                exit: |said, code| match code {
+                    Some(0) => LoginState::Done,
+                    _ => LoginState::Failed {
+                        message: if said.is_empty() {
+                            "вход не завершён".to_string()
+                        } else {
+                            format!("вход не завершён: {said}")
+                        },
+                        help: None,
+                    },
+                },
+                spawn_error: |err| LoginState::Failed {
+                    message: format!("не удалось запустить Tailscale: {err}"),
+                    help: Some(DOWNLOAD_URL.to_string()),
+                },
+            },
+        );
+        Self { inner }
+    }
+
+    pub fn state(&self) -> watch::Receiver<LoginState> {
+        self.inner.state.clone()
+    }
+
+    pub fn cancel(&self) {
+        self.inner.stop();
     }
 }
 
@@ -208,7 +416,7 @@ fn read_line(line: &str) -> Option<FunnelState> {
 fn failure(said: &str, code: Option<i32>) -> FunnelState {
     let lower = said.to_lowercase();
     let (message, help) = if lower.contains("logged out") || lower.contains("needslogin") || lower.contains("not logged in") {
-        ("войдите в Tailscale на этом ПК — и включите доступ ещё раз".to_string(), None)
+        ("нужен вход в Tailscale на этом ПК".to_string(), Some("login".to_string()))
     } else if lower.contains("is tailscale running") || lower.contains("failed to connect to local tailscale") {
         ("Tailscale не запущен — откройте его и включите доступ ещё раз".to_string(), None)
     } else if lower.contains("https") && lower.contains("not enabled") {
@@ -254,13 +462,80 @@ mod tests {
     #[test]
     fn failures_are_told_in_words() {
         let FunnelState::Failed { message, .. } = failure("Logged out.", Some(1)) else { panic!() };
-        assert!(message.contains("войдите"));
+        assert!(message.contains("вход"));
         let FunnelState::Failed { message, .. } =
             failure("failed to connect to local Tailscale daemon; is Tailscale running?", Some(1))
         else {
             panic!()
         };
         assert!(message.contains("не запущен"));
+    }
+
+    #[test]
+    fn the_account_is_read_from_status() {
+        let running = r#"{"BackendState":"Running","Self":{"UserID":42,"DNSName":"desk.tail1234.ts.net."},"User":{"42":{"LoginName":"me@gmail.com"}}}"#;
+        assert_eq!(read_status(running, ""), Account::Ready { login: "me@gmail.com".to_string() });
+        let stopped = r#"{"BackendState":"Stopped","CurrentTailnet":{"Name":"me@gmail.com"}}"#;
+        assert_eq!(read_status(stopped, ""), Account::Stopped { login: "me@gmail.com".to_string() });
+        assert_eq!(read_status(r#"{"BackendState":"NeedsLogin"}"#, ""), Account::NeedsLogin);
+        assert_eq!(
+            read_status("", "failed to connect to local tailscaled; it doesn't appear to be running"),
+            Account::NotRunning
+        );
+    }
+
+    /// Signing in: the page to open comes from the output, and a clean exit
+    /// means it is done.
+    #[test]
+    fn a_stand_in_login_hands_out_the_page_and_finishes() {
+        let dir = std::env::temp_dir().join(format!("ymsync-login-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = if cfg!(windows) {
+            let path = dir.join("tailscale.cmd");
+            std::fs::write(
+                &path,
+                "@echo off\r\necho.\r\necho To authenticate, visit:\r\necho.\r\necho https://login.tailscale.com/a/1a2b3c\r\nping -n 2 127.0.0.1 >nul\r\necho Success.\r\nexit /b 0\r\n",
+            )
+            .unwrap();
+            path
+        } else {
+            let path = dir.join("tailscale");
+            std::fs::write(&path, "#!/bin/sh\necho 'To authenticate, visit:'\necho '  https://login.tailscale.com/a/1a2b3c'\nsleep 1\necho Success.\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            path
+        };
+        let login = Login::start_with(Some(script), false);
+        let mut state = login.state();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let seen = runtime.block_on(async {
+            let mut seen = Vec::new();
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                loop {
+                    let now = state.borrow_and_update().clone();
+                    if !seen.contains(&now) {
+                        seen.push(now.clone());
+                    }
+                    if matches!(now, LoginState::Done | LoginState::Failed { .. }) {
+                        break;
+                    }
+                    if state.changed().await.is_err() {
+                        break;
+                    }
+                }
+            })
+            .await;
+            seen
+        });
+        assert!(
+            seen.contains(&LoginState::Waiting { url: "https://login.tailscale.com/a/1a2b3c".to_string() }),
+            "{seen:?}"
+        );
+        assert_eq!(seen.last(), Some(&LoginState::Done), "{seen:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Runs a stand-in for `tailscale` that prints what the real one does, and
@@ -307,7 +582,7 @@ mod tests {
             }
         );
         funnel.stop();
-        assert!(funnel.child.lock().unwrap().is_none());
+        assert!(funnel.inner.child.lock().unwrap().is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

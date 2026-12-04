@@ -56,6 +56,8 @@ struct AppState {
     session: SessionSlot,
     /// The room's door to the internet, while this machine hosts with it open.
     funnel: FunnelSlot,
+    /// Signing in to Tailscale, while it is under way.
+    login: Arc<std::sync::Mutex<Option<ymsync::funnel::Login>>>,
 }
 
 impl AppState {
@@ -503,8 +505,87 @@ fn internet_state(state: State<'_, AppState>) -> Option<ymsync::funnel::FunnelSt
     state.funnel.lock().expect("funnel mutex").as_ref().map(|funnel| funnel.current())
 }
 
-/// Opens one of Tailscale's pages in the browser: where to install it, and
-/// where to allow Funnel. Nothing else is let through.
+/// Where this machine stands with Tailscale: installed, running, signed in.
+#[tauri::command]
+async fn tailscale_account() -> Result<ymsync::funnel::Account, String> {
+    tokio::task::spawn_blocking(ymsync::funnel::account)
+        .await
+        .map_err(fail)
+}
+
+/// Signs this machine in to Tailscale — or up: a new account is made on the
+/// same page. The page opens in the browser by itself; progress comes to the
+/// window as `tailscale-login` events. Once signed in, a room hosted here with
+/// the internet switched on is opened again.
+#[tauri::command]
+async fn tailscale_login(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    use ymsync::funnel::{Account, Login, LoginState};
+    let account = tokio::task::spawn_blocking(ymsync::funnel::account)
+        .await
+        .map_err(fail)?;
+    match account {
+        Account::Ready { .. } => {
+            let _ = app.emit("tailscale-login", LoginState::Done);
+            return Ok(());
+        }
+        Account::NotInstalled { .. } => return Err("Tailscale не установлен".to_string()),
+        Account::NotRunning => {
+            return Err("Tailscale не запущен — откройте его из меню «Пуск»".to_string());
+        }
+        _ => {}
+    }
+    let login = Login::start(matches!(account, Account::Stopped { .. }));
+    let mut states = login.state();
+    // A new attempt replaces an older one, which is cancelled on the way out.
+    *state.login.lock().expect("login mutex") = Some(login);
+
+    let session = Arc::clone(&state.session);
+    let funnel = Arc::clone(&state.funnel);
+    let slot = Arc::clone(&state.login);
+    let internet = state.config().host.internet;
+    tauri::async_runtime::spawn(async move {
+        let mut opened = false;
+        loop {
+            let now = states.borrow_and_update().clone();
+            if let LoginState::Waiting { url } = &now
+                && !opened
+            {
+                opened = true;
+                let _ = open_external(url.clone());
+            }
+            let _ = app.emit("tailscale-login", now.clone());
+            match now {
+                LoginState::Done => {
+                    slot.lock().expect("login mutex").take();
+                    if internet && let Some(port) = session.lock().await.as_ref().and_then(Session::relay_port) {
+                        open_funnel(&app, &funnel, port);
+                    }
+                    break;
+                }
+                LoginState::Failed { .. } => {
+                    slot.lock().expect("login mutex").take();
+                    break;
+                }
+                _ => {}
+            }
+            if states.changed().await.is_err() {
+                break;
+            }
+        }
+    });
+    Ok(())
+}
+
+/// Gives up a sign-in that was started and not finished.
+#[tauri::command]
+fn tailscale_login_cancel(state: State<'_, AppState>) {
+    if let Some(login) = state.login.lock().expect("login mutex").take() {
+        login.cancel();
+    }
+}
+
+/// Opens one of Tailscale's pages in the browser: where to install it, where
+/// to sign in, and where to allow Funnel. Nothing else is let through.
 #[tauri::command]
 fn open_external(url: String) -> Result<(), String> {
     let allowed = ["https://tailscale.com/", "https://login.tailscale.com/"];
@@ -1370,6 +1451,7 @@ fn main() {
                 playlists: Mutex::new(None),
                 session: SessionSlot::default(),
                 funnel: FunnelSlot::default(),
+                login: Default::default(),
             });
             Ok(())
         })
@@ -1418,6 +1500,9 @@ fn main() {
             set_internet,
             internet_state,
             open_external,
+            tailscale_account,
+            tailscale_login,
+            tailscale_login_cancel,
             edit_track,
             history,
             clear_history,

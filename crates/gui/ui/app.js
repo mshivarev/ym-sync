@@ -113,6 +113,10 @@ const ui = {
   internetText: el("internet-text"),
   internetAction: el("internet-action"),
   internetOn: el("internet-on"),
+  tsAccount: el("ts-account"),
+  tsText: el("ts-text"),
+  tsAction: el("ts-action"),
+  tsCancel: el("ts-cancel"),
   tiles: el("tiles"),
   albumPin: el("album-pin"),
   dropOverlay: el("drop-overlay"),
@@ -889,6 +893,8 @@ function showView(name) {
   document.querySelector(".main").scrollTop = 0;
   // Headphones come and go: the list is read again each time the page opens.
   if (name === "settings") refreshOutputs();
+  // So does Tailscale: installed, started, signed in since the last look.
+  if (name === "room") refreshTailscale();
 }
 
 ui.nav.addEventListener("click", (event) => {
@@ -2911,7 +2917,10 @@ function renderInternet(state) {
     };
   } else if (kind === "failed") {
     text = `интернет: ${state.message}`;
-    if (state.help) {
+    if (state.help === "login") {
+      action = "Войти";
+      internetAction = () => startTailscaleLogin();
+    } else if (state.help) {
       action = state.help.includes("download") ? "Скачать" : "Открыть";
       internetAction = () => call("open_external", { url: state.help });
     }
@@ -2925,5 +2934,107 @@ ui.internetAction.addEventListener("click", () => internetAction?.());
 ui.internetOn.addEventListener("change", async () => {
   const on = ui.internetOn.checked;
   if (!(await attempt("set_internet", { on }))) ui.internetOn.checked = !on;
+  refreshTailscale();
 });
+
+// ---------- the Tailscale account ----------
+
+/// What the button under the switch does right now.
+let tsAction = null;
+let signingIn = false;
+
+/// Says where this machine stands with Tailscale, and offers the next step:
+/// install it, start it, sign in — which is also how an account is made.
+async function refreshTailscale() {
+  if (!ui.internetOn.checked) {
+    ui.tsAccount.classList.add("hidden");
+    return;
+  }
+  if (signingIn) return;
+  const account = await call("tailscale_account");
+  if (!account || signingIn) return;
+  renderAccount(account);
+}
+
+function renderAccount(account) {
+  ui.tsAccount.classList.remove("hidden");
+  ui.tsAccount.className = `ts-account ${account.state}`;
+  ui.tsCancel.classList.add("hidden");
+  tsAction = null;
+  let text = "";
+  let action = "";
+  switch (account.state) {
+    case "not_installed":
+      text = "Tailscale не установлен на этом ПК. Поставьте его — остальным ничего ставить не нужно.";
+      action = "Скачать";
+      tsAction = () => call("open_external", { url: account.url });
+      break;
+    case "not_running":
+      text = "Tailscale установлен, но не запущен — откройте его из меню «Пуск».";
+      action = "Проверить снова";
+      tsAction = () => refreshTailscale();
+      break;
+    case "needs_login":
+      text = "Нужен вход в Tailscale. Аккаунта нет — он создастся при первом входе через Google, Microsoft, GitHub или Apple.";
+      action = "Войти или зарегистрироваться";
+      tsAction = () => startTailscaleLogin();
+      break;
+    case "stopped":
+      text = `Tailscale выключен${account.login ? ` (аккаунт ${account.login})` : ""}.`;
+      action = "Включить";
+      tsAction = () => startTailscaleLogin();
+      break;
+    case "ready":
+      text = `Tailscale: вход выполнен${account.login ? ` — ${account.login}` : ""}.`;
+      break;
+    default:
+      text = `Tailscale: ${account.message || "не удалось узнать состояние"}`;
+      action = "Проверить снова";
+      tsAction = () => refreshTailscale();
+  }
+  ui.tsText.textContent = text;
+  ui.tsAction.textContent = action;
+  ui.tsAction.classList.toggle("hidden", !tsAction);
+}
+
+async function startTailscaleLogin() {
+  signingIn = true;
+  ui.tsAccount.classList.remove("hidden");
+  ui.tsText.textContent = "Запускаю вход в Tailscale…";
+  ui.tsAction.classList.add("hidden");
+  if (!(await attempt("tailscale_login"))) {
+    signingIn = false;
+    refreshTailscale();
+  }
+}
+
+/// The sign-in page has opened in the browser; this follows it to the end.
+function renderLogin(state) {
+  ui.tsAccount.classList.remove("hidden");
+  if (state.state === "waiting") {
+    signingIn = true;
+    ui.tsAccount.className = "ts-account waiting";
+    ui.tsText.textContent = "Завершите вход в открывшемся браузере — аккаунт можно создать там же.";
+    ui.tsAction.textContent = "Открыть страницу ещё раз";
+    tsAction = () => call("open_external", { url: state.url });
+    ui.tsAction.classList.remove("hidden");
+    ui.tsCancel.classList.remove("hidden");
+  } else if (state.state === "done") {
+    signingIn = false;
+    toast("вход в Tailscale выполнен");
+    refreshTailscale();
+  } else if (state.state === "failed") {
+    signingIn = false;
+    toast(state.message);
+    refreshTailscale();
+  }
+}
+
+ui.tsAction.addEventListener("click", () => tsAction?.());
+ui.tsCancel.addEventListener("click", async () => {
+  await call("tailscale_login_cancel");
+  signingIn = false;
+  refreshTailscale();
+});
+listen("tailscale-login", (event) => renderLogin(event.payload)).catch(() => {});
 listen("internet", (event) => renderInternet(event.payload)).catch(() => {});
