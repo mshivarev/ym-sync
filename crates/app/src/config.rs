@@ -46,6 +46,9 @@ pub struct Config {
     /// Show how far this device is from the room, in the player bar. Off by
     /// default: it is a diagnostic, not something a listener needs to watch.
     pub show_drift: bool,
+    /// Playlists pinned to the home screen, in the order they were pinned.
+    /// Kept whole, so the tiles draw with no internet.
+    pub pinned_playlists: Vec<crate::api::PlaylistInfo>,
     pub sync: SyncConfig,
     pub cache: CacheConfig,
     pub share: ShareConfig,
@@ -66,6 +69,7 @@ impl Default for Config {
             equalizer: Vec::new(),
             output_device: String::new(),
             show_drift: false,
+            pinned_playlists: Vec::new(),
             sync: SyncConfig::default(),
             cache: CacheConfig::default(),
             share: ShareConfig::default(),

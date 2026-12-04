@@ -164,6 +164,8 @@ struct Settings {
     output_device: String,
     /// The drift from the room is shown in the player bar.
     show_drift: bool,
+    /// Playlists pinned to the home screen.
+    pinned_playlists: Vec<api::PlaylistInfo>,
 }
 
 #[tauri::command]
@@ -193,7 +195,32 @@ fn settings(state: State<'_, AppState>) -> Settings {
         equalizer: cfg.equalizer.clone(),
         output_device: cfg.output_device.clone(),
         show_drift: cfg.show_drift,
+        pinned_playlists: cfg.pinned_playlists.clone(),
     }
+}
+
+/// Pins a playlist to the home screen, or unpins it. Answers with the pinned
+/// list as it now stands.
+#[tauri::command]
+fn pin_playlist(
+    playlist: api::PlaylistInfo,
+    pinned: bool,
+    state: State<'_, AppState>,
+) -> Result<Vec<api::PlaylistInfo>, String> {
+    let mut cfg = state.config();
+    let same = |p: &api::PlaylistInfo| p.owner == playlist.owner && p.kind == playlist.kind;
+    if pinned {
+        // Pinning again refreshes the title, the cover and the count.
+        match cfg.pinned_playlists.iter_mut().find(|p| same(p)) {
+            Some(existing) => *existing = playlist,
+            None => cfg.pinned_playlists.push(playlist),
+        }
+    } else {
+        cfg.pinned_playlists.retain(|p| !same(p));
+    }
+    let list = cfg.pinned_playlists.clone();
+    state.remember(cfg)?;
+    Ok(list)
 }
 
 /// Shows or hides the drift from the room in the player bar.
@@ -1308,6 +1335,7 @@ fn main() {
             set_volume,
             set_show_drift,
             import_dropped,
+            pin_playlist,
             edit_track,
             history,
             clear_history,

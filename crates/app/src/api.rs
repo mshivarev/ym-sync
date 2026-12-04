@@ -1005,7 +1005,7 @@ pub struct Plus {
 }
 
 /// One of the account's playlists, as a card shows it.
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PlaylistInfo {
     /// Whose playlist it is; with `kind`, what [`YandexMusic::playlist_tracks`] takes.
     pub owner: String,

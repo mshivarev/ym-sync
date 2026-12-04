@@ -109,6 +109,8 @@ const ui = {
   setLimit: el("set-limit"),
   setAuto: el("set-auto"),
   setOutput: el("set-output"),
+  tiles: el("tiles"),
+  albumPin: el("album-pin"),
   dropOverlay: el("drop-overlay"),
   editDialog: el("edit-dialog"),
   editTitle: el("edit-title"),
@@ -216,6 +218,8 @@ let volumeTimer = null;
 let volumeSaveTimer = null;
 /// The sound card saved in the settings; empty follows Windows.
 let outputDevice = "";
+/// Playlists pinned to the home screen, as config.toml keeps them.
+let pinned = [];
 /// The drift badge in the player bar; off unless asked for in the settings.
 let showDrift = false;
 let typingTimer = null;
@@ -620,6 +624,7 @@ async function openAlbum(album) {
   similarTo = null;
   ui.albumDelete.classList.add("hidden");
   ui.albumRadio.classList.add("hidden");
+  ui.albumPin.classList.add("hidden");
   ui.albumEyebrow.textContent = "Альбом";
   const mine = ++albumToken;
   albumTracks = [];
@@ -642,13 +647,15 @@ async function openAlbum(album) {
 }
 
 /// One of the account's playlists, on the same page an album gets.
-async function openPlaylist(playlist) {
-  albumReturn = "library";
+async function openPlaylist(playlist, from = "library") {
+  albumReturn = from;
   openPlaylistCard = playlist;
   similarTo = null;
   ui.albumRadio.classList.add("hidden");
   const local = playlist.owner === LOCAL_OWNER;
   ui.albumDelete.classList.toggle("hidden", !local);
+  ui.albumPin.classList.remove("hidden");
+  paintPinButton();
   ui.albumEyebrow.textContent = local ? "Плейлист на устройстве" : "Плейлист";
   const mine = ++albumToken;
   albumTracks = [];
@@ -668,6 +675,79 @@ async function openPlaylist(playlist) {
   albumTracks = tracks;
   ui.albumMeta.textContent = tracksWord(tracks.length);
   renderAlbumTracks();
+  // A pinned tile shows the count it had when pinned; this keeps it honest.
+  const tile = pinned.find((one) => samePlaylist(one, playlist));
+  if (tile && tile.track_count !== tracks.length) {
+    const list = await call("pin_playlist", { playlist: { ...tile, track_count: tracks.length }, pinned: true });
+    if (list) {
+      pinned = list;
+      renderPinned();
+    }
+  }
+}
+
+function samePlaylist(a, b) {
+  return Boolean(a && b) && a.owner === b.owner && a.kind === b.kind;
+}
+
+function paintPinButton() {
+  const on = pinned.some((one) => samePlaylist(one, openPlaylistCard));
+  setIcon(ui.albumPin, "i-pin");
+  ui.albumPin.querySelector("span").textContent = on ? "Открепить" : "Закрепить";
+  ui.albumPin.classList.toggle("on", on);
+  ui.albumPin.title = on ? "убрать плитку с главного экрана" : "плитка этого плейлиста на главном экране";
+}
+
+ui.albumPin.addEventListener("click", async () => {
+  const card = openPlaylistCard;
+  if (!card) return;
+  const on = !pinned.some((one) => samePlaylist(one, card));
+  const playlist = {
+    owner: card.owner,
+    kind: String(card.kind),
+    title: card.title,
+    track_count: albumTracks.length || card.track_count || 0,
+    cover_uri: card.cover_uri ?? null,
+  };
+  const list = await call("pin_playlist", { playlist, pinned: on });
+  if (!list) return;
+  pinned = list;
+  paintPinButton();
+  renderPinned();
+  toast(on ? `«${card.title}» на главном экране` : `«${card.title}» откреплён`);
+});
+
+/// Pinned playlists as tiles on the home screen, after «Мне нравится» and
+/// «Скачанное».
+function renderPinned() {
+  for (const old of ui.tiles.querySelectorAll(".tile.pinned")) old.remove();
+  for (const playlist of pinned) {
+    const tile = document.createElement("button");
+    tile.type = "button";
+    tile.className = "tile pinned";
+    tile.title = `открыть плейлист «${playlist.title}»`;
+    const art = document.createElement("span");
+    art.className = "tile-art cover";
+    fillCover(art, playlist, 200);
+    const text = document.createElement("span");
+    text.className = "tile-text";
+    const title = document.createElement("span");
+    title.className = "tile-title";
+    const name = document.createElement("span");
+    name.className = "tile-name";
+    name.textContent = playlist.title;
+    const chev = icon("i-chevron");
+    chev.classList.add("chev");
+    title.append(name, chev);
+    const meta = document.createElement("span");
+    meta.className = "tile-meta";
+    const count = playlist.track_count ? tracksWord(playlist.track_count) : "плейлист";
+    meta.textContent = playlist.owner === LOCAL_OWNER ? `на устройстве · ${count}` : count;
+    text.append(title, meta);
+    tile.append(art, text);
+    tile.addEventListener("click", () => openPlaylist(playlist, "home"));
+    ui.tiles.append(tile);
+  }
 }
 
 function setAlbumButtons(enabled) {
@@ -732,6 +812,10 @@ ui.albumDelete.addEventListener("click", async () => {
   const card = openPlaylistCard;
   if (!card || !confirm(`Удалить плейлист «${card.title}» с этого устройства?`)) return;
   if (!(await attempt("delete_playlist", { kind: card.kind }))) return;
+  if (pinned.some((one) => samePlaylist(one, card))) {
+    pinned = (await call("pin_playlist", { playlist: { ...card, kind: String(card.kind) }, pinned: false })) ?? pinned;
+    renderPinned();
+  }
   toast(`плейлист «${card.title}» удалён`);
   playlists = null;
   selectTab("playlists");
@@ -2740,6 +2824,8 @@ ui.update.addEventListener("click", async () => {
 
   ui.volume.value = Math.round(settings.volume * 100);
   paintVolume();
+  pinned = settings.pinned_playlists ?? [];
+  renderPinned();
   // The file supplies the defaults; both buttons then act on what is on screen,
   // and whatever connects is written back.
   ui.room.value = settings.room;
