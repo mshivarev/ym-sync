@@ -180,6 +180,9 @@ pub struct HostConfig {
     /// about what is playing. Turn it off to leave the room reachable only for
     /// those given the address by hand.
     pub discoverable: bool,
+    /// Also open the room to the internet through Tailscale Funnel; see
+    /// `ymsync::funnel`. Needs Tailscale on this machine, nothing on the others.
+    pub internet: bool,
 }
 
 impl Default for HostConfig {
@@ -190,6 +193,7 @@ impl Default for HostConfig {
             port: 8787,
             advertise: String::new(),
             discoverable: true,
+            internet: false,
         }
     }
 }

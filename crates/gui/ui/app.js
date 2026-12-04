@@ -109,6 +109,10 @@ const ui = {
   setLimit: el("set-limit"),
   setAuto: el("set-auto"),
   setOutput: el("set-output"),
+  internet: el("internet"),
+  internetText: el("internet-text"),
+  internetAction: el("internet-action"),
+  internetOn: el("internet-on"),
   tiles: el("tiles"),
   albumPin: el("album-pin"),
   dropOverlay: el("drop-overlay"),
@@ -425,6 +429,7 @@ async function raiseRoom() {
 
   const snapshot = await call("connect", {
     host: true,
+    internet: ui.internetOn.checked,
     advertise: ui.advertise.value,
     relay: ui.relay.value,
     room: ui.room.value,
@@ -2408,6 +2413,7 @@ async function enter(button, host) {
 
   const snapshot = await call("connect", {
     host,
+    internet: ui.internetOn.checked,
     advertise: ui.advertise.value,
     relay: ui.relay.value,
     room: ui.room.value,
@@ -2832,6 +2838,8 @@ ui.update.addEventListener("click", async () => {
   ui.password.value = settings.password;
   ui.relay.value = settings.relay;
   ui.advertise.value = settings.advertise;
+  ui.internetOn.checked = Boolean(settings.internet);
+  renderInternet(await call("internet_state"));
   ui.status.textContent = settings.hosting
     ? `${settings.room} · в прошлый раз комнату держал этот ПК`
     : `${settings.room} · ${settings.relay}`;
@@ -2869,3 +2877,53 @@ listen("tauri://drag-drop", async (event) => {
   await Promise.all([refreshLibrary(), refreshLikes()]);
   toast(report);
 }).catch(() => {});
+
+// ---------- the room's door to the internet ----------
+
+/// What the action button beside the status does right now.
+let internetAction = null;
+
+/// Draws where Tailscale Funnel stands: opening, waiting for a yes on
+/// Tailscale's page, the address to hand out, or why it did not work.
+function renderInternet(state) {
+  const kind = state?.state ?? "stopped";
+  ui.internet.classList.toggle("hidden", kind === "stopped");
+  ui.internet.className = `internet ${kind}${kind === "stopped" ? " hidden" : ""}`;
+  internetAction = null;
+  let text = "";
+  let action = "";
+  if (kind === "starting") {
+    text = "интернет: открываю через Tailscale…";
+  } else if (kind === "needs_approval") {
+    text = "интернет: разрешите Funnel для этого ПК в Tailscale — один раз";
+    action = "Открыть";
+    internetAction = () => call("open_external", { url: state.url });
+  } else if (kind === "ready") {
+    text = `из интернета: ${state.url}`;
+    action = "Копировать";
+    internetAction = async () => {
+      try {
+        await navigator.clipboard.writeText(state.url);
+        toast("адрес скопирован — отправьте его тем, кто подключится");
+      } catch {
+        toast(state.url);
+      }
+    };
+  } else if (kind === "failed") {
+    text = `интернет: ${state.message}`;
+    if (state.help) {
+      action = state.help.includes("download") ? "Скачать" : "Открыть";
+      internetAction = () => call("open_external", { url: state.help });
+    }
+  }
+  ui.internetText.textContent = text;
+  ui.internetAction.textContent = action;
+  ui.internetAction.classList.toggle("hidden", !internetAction);
+}
+
+ui.internetAction.addEventListener("click", () => internetAction?.());
+ui.internetOn.addEventListener("change", async () => {
+  const on = ui.internetOn.checked;
+  if (!(await attempt("set_internet", { on }))) ui.internetOn.checked = !on;
+});
+listen("internet", (event) => renderInternet(event.payload)).catch(() => {});

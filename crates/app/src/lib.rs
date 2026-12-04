@@ -13,6 +13,7 @@ pub mod config;
 pub mod discover;
 pub mod engine;
 pub mod eq;
+pub mod funnel;
 pub mod history;
 pub mod import;
 pub mod likes;

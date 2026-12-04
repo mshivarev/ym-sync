@@ -326,6 +326,10 @@
           <div class="playlist-title">Комната</div>
           <div id="status" class="status">не подключено</div>
           <div id="hosting" class="chip hidden" title="комнату держит это устройство"></div>
+          <div id="internet" class="internet hidden">
+            <span id="internet-text"></span>
+            <button type="button" id="internet-action" class="chip-btn small hidden"></button>
+          </div>
         </div>
         <button id="disconnect" class="btn danger hidden">
           <svg class="i"><use href="#i-power" /></svg>Отключиться
@@ -394,6 +398,11 @@
               <input id="advertise" class="field" placeholder="определю сам" title="какой адрес сообщать остальным, когда комнату держит этот ПК; заполните, если определился не тот — например на машине с VPN" />
             </label>
             <p class="hint">Остальные подключатся к этому ПК. Так же выглядит и прослушивание скачанного без интернета.</p>
+            <label class="check">
+              <input id="internet-on" type="checkbox" />
+              <span>пускать и из интернета — через Tailscale Funnel</span>
+            </label>
+            <p class="hint">Белый IP не нужен. Tailscale ставится только на этот ПК, остальным достаточно адреса <code>wss://…</code>, который появится здесь. Свои файлы участников через интернет не передаются — только то, что играет из Яндекса и с этого ПК.</p>
             <div class="row">
               <button id="host" class="btn">Хостить</button>
             </div>

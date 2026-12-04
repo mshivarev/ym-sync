@@ -34,6 +34,7 @@ use ymsync_proto::TrackRef;
 /// the page was told, so the slot stayed full and every later connect answered
 /// «уже подключено» for the rest of the run.
 type SessionSlot = Arc<Mutex<Option<Session>>>;
+type FunnelSlot = Arc<std::sync::Mutex<Option<ymsync::funnel::Funnel>>>;
 
 struct AppState {
     /// What the window is working with. Written back to `config_path` whenever a
@@ -53,6 +54,8 @@ struct AppState {
     /// The engine plus whatever it brought up — a hosted relay, the file server
     /// for cached tracks. Held whole so that disconnecting closes those ports.
     session: SessionSlot,
+    /// The room's door to the internet, while this machine hosts with it open.
+    funnel: FunnelSlot,
 }
 
 impl AppState {
@@ -147,6 +150,8 @@ struct Settings {
     hosting: bool,
     /// Address to advertise while hosting; empty means "work it out".
     advertise: String,
+    /// A hosted room is also opened to the internet.
+    internet: bool,
     /// Cached tracks will be offered to the rest of the room over the network.
     sharing: bool,
     cache_dir: String,
@@ -180,6 +185,7 @@ fn settings(state: State<'_, AppState>) -> Settings {
         config_path: state.config_path.display().to_string(),
         hosting: cfg.host.enabled,
         advertise: cfg.host.advertise.clone(),
+        internet: cfg.host.internet,
         sharing: cfg.share.enabled,
         // A path that cannot be worked out is not worth failing the whole window
         // over: the panel simply shows no location.
@@ -365,6 +371,7 @@ async fn connect(
     relay: String,
     room: String,
     password: String,
+    internet: Option<bool>,
     state: State<'_, AppState>,
 ) -> Result<Snapshot, String> {
     let mut slot = state.session.lock().await;
@@ -389,6 +396,9 @@ async fn connect(
     cfg.room = room;
     cfg.room_token = password;
     cfg.host.enabled = host;
+    if let Some(internet) = internet {
+        cfg.host.internet = internet;
+    }
     if host {
         // Empty means «определи сам» rather than «оставь как было»: the field is
         // filled from the file, so what is in it now is what the user meant.
@@ -414,14 +424,19 @@ async fn connect(
         .map_err(fail)?;
     let snapshot = session.handle().snapshot();
 
+    let open_to_internet = cfg.host.enabled && cfg.host.internet;
     if let Err(err) = state.remember(cfg) {
         let _ = app.emit("notice", format!("не удалось сохранить настройки: {err}"));
+    }
+    if open_to_internet && let Some(port) = session.relay_port() {
+        open_funnel(&app, &state.funnel, port);
     }
 
     // Push every engine state change to the page, and hand the session back when
     // the engine stops — which is what happens when the room closes.
     let mut snapshots = session.handle().subscribe();
     let slot_for_watch = Arc::clone(&state.session);
+    let funnel_for_watch = Arc::clone(&state.funnel);
     tauri::async_runtime::spawn(async move {
         while snapshots.changed().await.is_ok() {
             let snapshot = snapshots.borrow_and_update().clone();
@@ -434,11 +449,73 @@ async fn connect(
         if let Some(session) = slot_for_watch.lock().await.take() {
             let _ = session.shutdown().await;
         }
+        close_funnel(&app, &funnel_for_watch);
         let _ = app.emit("closed", ());
     });
 
     *slot = Some(session);
     Ok(snapshot)
+}
+
+/// Opens the hosted relay to the internet and tells the page how it goes.
+fn open_funnel(app: &AppHandle, slot: &FunnelSlot, port: u16) {
+    let funnel = ymsync::funnel::Funnel::start(port);
+    let mut states = funnel.state();
+    let _ = app.emit("internet", funnel.current());
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        while states.changed().await.is_ok() {
+            let state = states.borrow_and_update().clone();
+            if app.emit("internet", state).is_err() {
+                break;
+            }
+        }
+    });
+    // Replacing an older one closes it.
+    *slot.lock().expect("funnel mutex") = Some(funnel);
+}
+
+fn close_funnel(app: &AppHandle, slot: &FunnelSlot) {
+    if let Some(funnel) = slot.lock().expect("funnel mutex").take() {
+        funnel.stop();
+        let _ = app.emit("internet", ymsync::funnel::FunnelState::Stopped);
+    }
+}
+
+/// Opens or closes the room to the internet while it is hosted here, and keeps
+/// the choice for the next time.
+#[tauri::command]
+async fn set_internet(app: AppHandle, on: bool, state: State<'_, AppState>) -> Result<(), String> {
+    let mut cfg = state.config();
+    cfg.host.internet = on;
+    state.remember(cfg)?;
+    let port = state.session.lock().await.as_ref().and_then(Session::relay_port);
+    match (on, port) {
+        (true, Some(port)) => open_funnel(&app, &state.funnel, port),
+        _ => close_funnel(&app, &state.funnel),
+    }
+    Ok(())
+}
+
+/// Where the internet door stands, for a page that was reloaded.
+#[tauri::command]
+fn internet_state(state: State<'_, AppState>) -> Option<ymsync::funnel::FunnelState> {
+    state.funnel.lock().expect("funnel mutex").as_ref().map(|funnel| funnel.current())
+}
+
+/// Opens one of Tailscale's pages in the browser: where to install it, and
+/// where to allow Funnel. Nothing else is let through.
+#[tauri::command]
+fn open_external(url: String) -> Result<(), String> {
+    let allowed = ["https://tailscale.com/", "https://login.tailscale.com/"];
+    if !allowed.iter().any(|prefix| url.starts_with(prefix)) || url.chars().any(|c| c.is_whitespace() || c == '"') {
+        return Err("эту ссылку приложение не открывает".to_string());
+    }
+    std::process::Command::new("rundll32")
+        .args(["url.dll,FileProtocolHandler", &url])
+        .spawn()
+        .map(|_| ())
+        .map_err(fail)
 }
 
 /// Saves the Yandex token typed into the window, checking it first.
@@ -494,7 +571,8 @@ async fn accept_token(token: String, state: &AppState) -> Result<String, String>
 }
 
 #[tauri::command]
-async fn disconnect(state: State<'_, AppState>) -> Result<(), String> {
+async fn disconnect(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    close_funnel(&app, &state.funnel);
     if let Some(session) = state.session.lock().await.take() {
         session.shutdown().await.map_err(fail)?;
     }
@@ -1291,6 +1369,7 @@ fn main() {
                 likes: Mutex::new(None),
                 playlists: Mutex::new(None),
                 session: SessionSlot::default(),
+                funnel: FunnelSlot::default(),
             });
             Ok(())
         })
@@ -1336,6 +1415,9 @@ fn main() {
             set_show_drift,
             import_dropped,
             pin_playlist,
+            set_internet,
+            internet_state,
+            open_external,
             edit_track,
             history,
             clear_history,

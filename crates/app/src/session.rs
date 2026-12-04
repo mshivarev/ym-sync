@@ -52,6 +52,11 @@ impl Session {
         self.join_url.as_deref()
     }
 
+    /// The port this machine's own relay listens on, when it hosts the room.
+    pub fn relay_port(&self) -> Option<u16> {
+        self.relay.as_ref().map(|relay| relay.local_addr().port())
+    }
+
     /// The port cached tracks are being served on, if sharing is on.
     pub fn share_port(&self) -> Option<u16> {
         self.share.as_ref().map(share::Server::port)
@@ -147,7 +152,12 @@ pub async fn start(
     // 2. Serve this machine's cached tracks. Before the engine, so the port is
     //    known and can go out with the first announcement.
     let hot = share::Hot::default();
-    let share = if cfg.share.enabled {
+    // A room reached over the internet — a `wss://` address, as Tailscale
+    // Funnel gives — has no network in common with this peer: nobody could
+    // reach its file server, and the relay would hand out a loopback address
+    // for it. So such a peer neither offers its tracks nor asks for others'.
+    let over_internet = relay_url.starts_with("wss://");
+    let share = if cfg.share.enabled && !over_internet {
         match share::serve_with(Arc::clone(&cache), hot.clone(), room_token, cfg.share.port).await {
             Ok(server) => {
                 info!(port = server.port(), "sharing cached tracks with the room");
@@ -212,6 +222,7 @@ mod tests {
                 port: 0,
                 advertise: "192.168.1.50".to_string(),
                 discoverable: true,
+                internet: false,
             },
             share: ShareConfig {
                 enabled: false,

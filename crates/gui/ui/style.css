@@ -1993,6 +1993,31 @@ body.queue-dragging * {
   color: var(--dim);
 }
 
+/* ---------- the internet door ---------- */
+
+.internet {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 8px;
+  font-size: 13px;
+  color: var(--dim);
+  overflow-wrap: anywhere;
+}
+
+.internet.ready {
+  color: var(--good);
+}
+
+.internet.needs_approval {
+  color: var(--warn);
+}
+
+.internet.failed {
+  color: var(--bad);
+}
+
 /* ---------- dropping files, editing a track ---------- */
 
 .drop-overlay {

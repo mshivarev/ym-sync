@@ -455,6 +455,7 @@ pub async fn spawn(cfg: &Config, wiring: Wiring) -> Result<Handle> {
             probe_every,
         },
         relinking: None,
+        over_internet: relay_url.starts_with("wss://"),
         fresh_link: false,
         resume_after_relink: false,
         snapshots,
@@ -756,6 +757,8 @@ struct Engine {
     connected: bool,
     /// What it takes to dial the relay again.
     relink: RelinkParams,
+    /// The room is reached over the internet (`wss://`), not the local network.
+    over_internet: bool,
     /// The task dialling the relay while the connection is down.
     relinking: Option<JoinHandle<()>>,
     /// The next room state comes over a new connection and is taken as it is:
@@ -1338,6 +1341,10 @@ impl Engine {
     /// window after an eviction it can, and then our own file server answers 404
     /// and the fetch moves on, which costs one request on loopback.
     fn peers_with(&self, track_id: &str) -> Vec<String> {
+        // Over the internet the others' file servers are out of reach.
+        if self.over_internet {
+            return Vec::new();
+        }
         self.shares
             .iter()
             .filter(|share| share.tracks.iter().any(|id| id == track_id))
