@@ -572,6 +572,33 @@ mod tests {
         }
     }
 
+    /// Needs a video on disk: `YMSYNC_TEST_VIDEO=clip.mp4 cargo test -p ymsync
+    /// sound_taken_from -- --ignored`. The sound kept from a video has to be
+    /// something this very player decodes, and not silence.
+    #[test]
+    #[ignore]
+    fn sound_taken_from_a_video_plays() {
+        let video = std::env::var("YMSYNC_TEST_VIDEO").expect("YMSYNC_TEST_VIDEO");
+        let dir = std::env::temp_dir().join(format!("ymsync-video-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = crate::cache::Cache::open(&dir, 0).unwrap();
+        let imported = crate::import::from_path(&cache, &video).expect("import");
+        println!("{:?} {} bytes", imported.track, imported.bytes);
+        assert!(imported.track.duration_ms > 0, "no length");
+
+        let data = cache.read(&imported.track.track_id).unwrap();
+        let len = data.len() as u64;
+        let decoder = build_decoder(Cursor::new(data), Some(len)).expect("the player decodes it");
+        let rate = decoder.sample_rate() as u64 * decoder.channels() as u64;
+        let samples: Vec<f32> = decoder.collect();
+        let seconds_ms = samples.len() as u64 * 1000 / rate;
+        let loud = samples.iter().filter(|s| s.abs() > 0.01).count();
+        println!("decoded {seconds_ms} ms, {loud} audible samples");
+        assert!(loud > 1000, "decoded silence");
+        assert!(seconds_ms.abs_diff(imported.track.duration_ms) < 1500, "length disagrees");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The point of it all: sound comes out while the file is still arriving.
     #[test]
     fn audio_decodes_before_the_download_finishes() {

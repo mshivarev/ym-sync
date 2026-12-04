@@ -1091,10 +1091,11 @@ impl Engine {
             Command::CacheChanged => self.refresh_cache_view(),
 
             Command::Like { track, liked } => {
-                let Some(api) = self.api.clone() else {
+                let api = self.api.clone();
+                if api.is_none() && !crate::likes::is_local(&track.track_id) {
                     self.notice = Some(NO_TOKEN.to_string());
                     return;
-                };
+                }
                 let likes = Arc::clone(&self.likes);
                 let internal = internal.clone();
                 let label = track.to_string();
@@ -1102,7 +1103,7 @@ impl Engine {
                 // of the whole list, and the loop has a room to keep in time.
                 tokio::spawn(async move {
                     let error = likes
-                        .set(&api, &track, liked)
+                        .set(api.as_deref(), &track, liked)
                         .await
                         .err()
                         .map(|err| format!("{err:#}"));

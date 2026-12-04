@@ -109,6 +109,11 @@ const ui = {
   setLimit: el("set-limit"),
   setAuto: el("set-auto"),
   setOutput: el("set-output"),
+  dropOverlay: el("drop-overlay"),
+  editDialog: el("edit-dialog"),
+  editTitle: el("edit-title"),
+  editArtist: el("edit-artist"),
+  editCancel: el("edit-cancel"),
   setDrift: el("set-drift"),
   setDir: el("set-dir"),
   setSave: el("set-save"),
@@ -448,6 +453,41 @@ function playFrom(tracks, index) {
   return withRoom(() => call("queue_tracks", { tracks, start: index, replace: true }));
 }
 
+// ---------- play buttons of lists ----------
+
+/// The round «играть» buttons of an album, an artist and the collection, and the
+/// list each one plays. The one that started what is playing now shows a pause
+/// and pauses it; pressed again it resumes rather than starting over.
+const listPlays = [];
+/// The button the room's current queue was started from.
+let playingFrom = null;
+
+function bindListPlay(button, tracks, start) {
+  listPlays.push({ button, tracks });
+  button.addEventListener("click", async () => {
+    if (ownsPlayback(button, tracks)) {
+      call("control", { action: "toggle" });
+      return;
+    }
+    playingFrom = button;
+    await start();
+  });
+}
+
+function ownsPlayback(button, tracks) {
+  const id = latest?.track?.track_id;
+  return playingFrom === button && Boolean(id) && tracks().some((track) => track.track_id === id);
+}
+
+function paintListPlays(snapshot) {
+  for (const { button, tracks } of listPlays) {
+    const on = snapshot.playing && ownsPlayback(button, tracks);
+    setIcon(button, on ? "i-pause" : "i-play");
+    button.title = ownsPlayback(button, tracks) ? (on ? "пауза" : "продолжить") : "играть всё";
+  }
+  setIcon(ui.wavePlay, snapshot.station && snapshot.playing ? "i-pause" : "i-play");
+}
+
 // ---------- search ----------
 
 function hideSuggest() {
@@ -653,7 +693,7 @@ function renderAlbumTracks() {
   );
 }
 
-ui.albumPlay.addEventListener("click", () => playFrom(albumTracks, 0));
+bindListPlay(ui.albumPlay, () => albumTracks, () => playFrom(albumTracks, 0));
 ui.albumQueue.addEventListener("click", async () => {
   ui.albumQueue.disabled = true;
   const done = await withRoom(() =>
@@ -869,7 +909,6 @@ function updateHeart() {
   setIcon(ui.heart, liked ? "i-heart" : "i-heart-outline");
   ui.heart.title = liked ? "убрать из «Мне нравится»" : "в «Мне нравится»";
   ui.heart.disabled = !track;
-  ui.heart.classList.toggle("hidden", isOwn(track));
   ui.addPl.disabled = !track;
 }
 
@@ -973,7 +1012,7 @@ function trackItem(track, index, { current, onClick, trailing, extra, queueable 
   // Not on the queue's own rows, where every track is already queued.
   if (queueable) item.append(playNextButton(track), queueButton(track));
   // A like is Yandex's; an own file keeps the column, without the button.
-  item.append(isOwn(track) ? heartSpacer() : heartButton(track));
+  item.append(heartButton(track));
   if (extra) item.append(extra);
   return item;
 }
@@ -1012,12 +1051,6 @@ function playNextButton(track) {
     if (done) toast(`следующим: ${track.artist} — ${track.title}`);
   });
   return button;
-}
-
-function heartSpacer() {
-  const spacer = document.createElement("span");
-  spacer.className = "heart spacer";
-  return spacer;
 }
 
 /// The heart, drawn from the stored «Мне нравится».
@@ -1277,7 +1310,7 @@ function renderDownloads() {
         current: false,
         trailing: fmtSize(entry.bytes),
         onClick: () => playFrom(library, index),
-        extra: dropButton(entry),
+        extra: rowActions(entry),
       }),
     ),
   );
@@ -1445,7 +1478,7 @@ function renderAlbums() {
         trackItem(entry, index, {
           current: false,
           onClick: () => playFrom(group.tracks, index),
-          extra: dropButton(entry),
+          extra: rowActions(entry),
         }),
       );
     });
@@ -1471,6 +1504,51 @@ function albumGroups() {
     return unnamed(a) - unnamed(b) || a.name.localeCompare(b.name, "ru");
   });
 }
+
+/// What a row on this disk offers besides playing: a new name, and deletion.
+function rowActions(entry) {
+  const actions = document.createDocumentFragment();
+  actions.append(editButton(entry), dropButton(entry));
+  return actions;
+}
+
+function editButton(entry) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "enqueue edit";
+  button.append(icon("i-edit"));
+  button.title = "изменить название и исполнителя";
+  button.addEventListener("click", () => openEditor(entry));
+  return button;
+}
+
+/// The track the open editor is for.
+let editing = null;
+
+function openEditor(entry) {
+  editing = entry;
+  ui.editTitle.value = entry.title ?? "";
+  ui.editArtist.value = entry.artist === "неизвестный исполнитель" ? "" : (entry.artist ?? "");
+  ui.editDialog.showModal();
+  ui.editTitle.select();
+}
+
+ui.editCancel.addEventListener("click", () => ui.editDialog.close());
+ui.editDialog.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (!editing) return;
+  const title = ui.editTitle.value.trim();
+  if (!title) {
+    ui.editTitle.focus();
+    return;
+  }
+  const saved = await call("edit_track", { id: editing.track_id, title, artist: ui.editArtist.value.trim() });
+  if (!saved) return;
+  ui.editDialog.close();
+  editing = null;
+  toast(`теперь: ${saved.artist} — ${saved.title}`);
+  await Promise.all([refreshLibrary(), refreshLikes()]);
+});
 
 /// Deleting a download. Only for rows that are on this disk: a like is not a file.
 function dropButton(entry) {
@@ -1619,6 +1697,7 @@ function render(snapshot) {
 
   document.body.classList.toggle("playing", Boolean(snapshot.playing));
   setIcon(ui.toggle, snapshot.playing ? "i-pause" : "i-play");
+  paintListPlays(snapshot);
   ui.position.textContent = snapshot.loading || snapshot.waiting ? "…" : fmt(snapshot.position_ms);
   ui.duration.textContent = fmt(snapshot.duration_ms);
   if (!dragging) {
@@ -2113,7 +2192,7 @@ async function openArtist(track) {
 ui.artist.addEventListener("click", () => openArtist(latest?.track));
 ui.nowArtist.addEventListener("click", () => openArtist(latest?.track));
 ui.artistBack.addEventListener("click", () => showView(beforeArtist));
-ui.artistPlay.addEventListener("click", () => playFrom(artistTracks, 0));
+bindListPlay(ui.artistPlay, () => artistTracks, () => playFrom(artistTracks, 0));
 ui.artistNext.addEventListener("click", async () => {
   const done = await withRoom(() => attempt("play_next", { tracks: artistTracks }));
   if (done) toast(`следующим: ${ui.artistName.textContent}`);
@@ -2362,7 +2441,14 @@ async function loadSource(button, source, value, replace) {
   }
 }
 
-ui.wavePlay.addEventListener("click", () => loadSource(ui.wavePlay, "wave", "", true));
+ui.wavePlay.addEventListener("click", () => {
+  // The wave already plays: the button pauses and resumes it, as the player does.
+  if (latest?.station) {
+    call("control", { action: "toggle" });
+    return;
+  }
+  loadSource(ui.wavePlay, "wave", "", true);
+});
 ui.wave.addEventListener("click", () => call("control", { action: "stop_wave" }));
 
 ui.find.addEventListener("click", async () => {
@@ -2494,7 +2580,7 @@ ui.dlCancel.addEventListener("click", () => call("cancel_downloads"));
 // Replacing the queue with the library is how you listen with no internet: every
 // one of these plays off the disk. On the «мне нравится» tab it is the playlist
 // instead, which is the same act with a different list.
-ui.libPlay.addEventListener("click", () => queueTracks(visibleTracks(), true));
+bindListPlay(ui.libPlay, () => visibleTracks(), () => queueTracks(visibleTracks(), true));
 ui.libQueue.addEventListener("click", () => queueTracks(visibleTracks()));
 
 // Everything liked that is not on this disk yet, queued behind playback one by
@@ -2680,3 +2766,20 @@ ui.update.addEventListener("click", async () => {
     toast("Войдите в Яндекс на странице «Настройки» — без этого поиск и волна недоступны");
   }
 })();
+
+// ---------- files dropped on the window ----------
+
+// The window takes files dropped from Explorer itself and says where they are;
+// the page only shows that it is listening, and hands the paths over.
+listen("tauri://drag-enter", () => ui.dropOverlay.classList.remove("hidden")).catch(() => {});
+listen("tauri://drag-leave", () => ui.dropOverlay.classList.add("hidden")).catch(() => {});
+listen("tauri://drag-drop", async (event) => {
+  ui.dropOverlay.classList.add("hidden");
+  const paths = event.payload?.paths ?? [];
+  if (!paths.length) return;
+  toast(paths.length === 1 ? "добавляю файл…" : `добавляю файлы: ${paths.length}…`);
+  const report = await call("import_dropped", { paths });
+  if (!report) return;
+  await Promise.all([refreshLibrary(), refreshLikes()]);
+  toast(report);
+}).catch(() => {});

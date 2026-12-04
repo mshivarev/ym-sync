@@ -339,6 +339,33 @@ impl Cache {
         Ok(updated.len())
     }
 
+    /// Gives a cached track another title or artist. Blocking: one small write.
+    ///
+    /// Only what this device shows changes; a room that already has the track
+    /// queued keeps the name it was queued under.
+    pub fn retitle(&self, id: &str, title: &str, artist: &str) -> Result<TrackRef> {
+        let title = title.trim();
+        let artist = artist.trim();
+        if title.is_empty() {
+            bail!("название не может быть пустым");
+        }
+        let sidecar = {
+            let mut index = self.lock();
+            let entry = index
+                .get_mut(id)
+                .with_context(|| format!("трека {id} нет на этом устройстве"))?;
+            entry.sidecar.track.title = title.to_string();
+            entry.sidecar.track.artist = if artist.is_empty() {
+                "неизвестный исполнитель".to_string()
+            } else {
+                artist.to_string()
+            };
+            entry.sidecar.clone()
+        };
+        self.write_sidecar(id, &sidecar)?;
+        Ok(sidecar.track)
+    }
+
     /// Deletes a track from the cache. Blocking.
     pub fn remove(&self, id: &str) -> Result<()> {
         if !valid_id(id) {
@@ -579,6 +606,20 @@ mod tests {
             cover_uri: None,
             added_by: None,
         }
+    }
+
+    #[test]
+    fn a_new_title_and_artist_survive_a_restart() {
+        let temp = TempCache::new("retitle");
+        temp.cache.insert(&track("local_1"), b"audio", true).unwrap();
+        let renamed = temp.cache.retitle("local_1", "  Песня ", "").unwrap();
+        assert_eq!(renamed.title, "Песня");
+        assert_eq!(renamed.artist, "неизвестный исполнитель");
+        assert!(temp.cache.retitle("local_1", " ", "x").is_err(), "a title is required");
+        assert!(temp.cache.retitle("nope", "a", "b").is_err());
+        let reopened = temp.reopen();
+        assert_eq!(reopened.track("local_1").unwrap().title, "Песня");
+        assert_eq!(reopened.read("local_1").unwrap().as_ref(), b"audio");
     }
 
     #[test]

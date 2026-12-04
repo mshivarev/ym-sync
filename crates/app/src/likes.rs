@@ -31,6 +31,11 @@ use ymsync_proto::TrackRef;
 
 use crate::api::{Track, YandexMusic};
 
+/// A file imported on this device rather than a Yandex track; see `import`.
+pub fn is_local(track_id: &str) -> bool {
+    track_id.starts_with("local_")
+}
+
 /// Where the list lives, inside the cache directory.
 ///
 /// Deliberately not `likes.json`: the cache treats every `<id>.json` in that
@@ -149,10 +154,45 @@ impl Likes {
     /// is a lie that survives until the next refresh. The track is passed whole so
     /// that a like made from the player also puts a playable row into the list —
     /// otherwise the list would show what was liked only after a refresh.
-    pub async fn set(&self, api: &YandexMusic, track: &TrackRef, liked: bool) -> Result<()> {
-        api.set_liked(&track.track_id, liked).await?;
+    ///
+    /// A file of this device's own is not Yandex's to know about: its like lives
+    /// here only, and needs no account.
+    pub async fn set(&self, api: Option<&YandexMusic>, track: &TrackRef, liked: bool) -> Result<()> {
+        if !is_local(&track.track_id) {
+            let api = api.context("нет токена Яндекса: лайкать можно только свои файлы")?;
+            api.set_liked(&track.track_id, liked).await?;
+        }
         self.apply(track, liked);
         Ok(())
+    }
+
+    /// Likes a file of this device's own, with no account involved.
+    pub fn like_local(&self, track: &TrackRef) {
+        if is_local(&track.track_id) {
+            self.apply(track, true);
+        }
+    }
+
+    /// Takes a new title or artist for a track already in the list.
+    pub fn rename(&self, track: &TrackRef) {
+        let stored = {
+            let mut current = self.lock();
+            if !current.ids.contains(&track.track_id) {
+                return;
+            }
+            let tracks: Vec<TrackRef> = current
+                .tracks
+                .iter()
+                .map(|t| if t.track_id == track.track_id { track.clone() } else { t.clone() })
+                .collect();
+            current.tracks = Arc::new(tracks);
+            current.revision += 1;
+            Stored {
+                updated_ms: current.updated_ms,
+                tracks: current.tracks.as_ref().clone(),
+            }
+        };
+        self.save(&stored);
     }
 
     /// The half of [`Likes::set`] that happens once the server has agreed.
@@ -180,10 +220,18 @@ impl Likes {
         self.save(&stored);
     }
 
-    /// Replaces the list with what the server just said.
+    /// Replaces the list with what the server just said. Likes of this device's
+    /// own files are not the server's, so they stay, ahead of the rest.
     fn replace(&self, tracks: Vec<TrackRef>) {
         let stored = {
             let mut current = self.lock();
+            let tracks: Vec<TrackRef> = current
+                .tracks
+                .iter()
+                .filter(|t| is_local(&t.track_id))
+                .cloned()
+                .chain(tracks.into_iter().filter(|t| !is_local(&t.track_id)))
+                .collect();
             current.ids = tracks.iter().map(|t| t.track_id.clone()).collect();
             current.tracks = Arc::new(tracks);
             current.revision += 1;
@@ -245,6 +293,30 @@ mod tests {
             cover_uri: None,
             added_by: None,
         }
+    }
+
+    /// A dropped file is liked on this device alone, and a refresh from Yandex
+    /// — which has never heard of it — must not take the like away.
+    #[test]
+    fn a_like_of_an_own_file_outlives_a_refresh() {
+        let dir = TempDir::new("local");
+        let likes = Likes::open(&dir.0);
+        likes.like_local(&track("local_abc"));
+        likes.like_local(&track("12345")); // not a local file: ignored
+        assert!(likes.contains("local_abc"));
+        assert!(!likes.contains("12345"));
+
+        likes.replace(vec![track("1"), track("2")]);
+        assert!(likes.contains("local_abc"));
+        assert_eq!(likes.count(), 3);
+
+        let again = Likes::open(&dir.0);
+        assert!(again.contains("local_abc"), "kept on disk");
+
+        let mut renamed = track("local_abc");
+        renamed.title = "Новое".to_string();
+        again.rename(&renamed);
+        assert_eq!(again.tracks()[0].title, "Новое");
     }
 
     #[test]

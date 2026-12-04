@@ -1967,6 +1967,76 @@ body.queue-dragging * {
   color: var(--dim);
 }
 
+/* ---------- dropping files, editing a track ---------- */
+
+.drop-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 20;
+  display: grid;
+  place-items: center;
+  background: rgb(11 11 13 / 72%);
+  border: 3px dashed var(--accent);
+  border-radius: 16px;
+  pointer-events: none;
+}
+
+.drop-card {
+  display: grid;
+  justify-items: center;
+  gap: 10px;
+  padding: 28px 36px;
+  border-radius: var(--radius);
+  background: var(--surface-2);
+  text-align: center;
+  max-width: 420px;
+}
+
+.drop-card .i {
+  width: 40px;
+  height: 40px;
+  color: var(--bad);
+}
+
+.drop-title {
+  font-size: 20px;
+  font-weight: 700;
+}
+
+.drop-sub {
+  color: var(--dim);
+  font-size: 13px;
+}
+
+.edit-dialog {
+  width: min(440px, calc(100vw - 32px));
+  padding: 0;
+  border: none;
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: 0 24px 64px rgb(0 0 0 / 60%);
+}
+
+.edit-dialog::backdrop {
+  background: rgb(0 0 0 / 55%);
+}
+
+.edit-form {
+  display: grid;
+  gap: 14px;
+  padding: 22px;
+}
+
+.edit-form h2 {
+  margin: 0;
+}
+
+.edit-buttons {
+  justify-content: flex-end;
+  gap: 10px;
+}
+
 /* ---------- toast ---------- */
 
 .toast {

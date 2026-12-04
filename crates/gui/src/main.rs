@@ -968,7 +968,8 @@ async fn install_update(app: AppHandle, state: State<'_, AppState>) -> Result<()
 /// app stores its offline tracks encrypted.
 #[tauri::command]
 async fn import_tracks(state: State<'_, AppState>) -> Result<String, String> {
-    let cache = state.cache().await?;
+    // Before the dialog: a cache that cannot open is better said up front.
+    state.cache().await?;
 
     // The dialog is modal and blocking, so it does not belong on the async
     // runtime's threads.
@@ -976,6 +977,7 @@ async fn import_tracks(state: State<'_, AppState>) -> Result<String, String> {
         rfd::FileDialog::new()
             .set_title("Выберите музыку")
             .add_filter("Аудио", ymsync::import::AUDIO_EXTENSIONS)
+            .add_filter("Видео — возьму звук", ymsync::import::VIDEO_EXTENSIONS)
             .pick_files()
     })
     .await
@@ -986,14 +988,53 @@ async fn import_tracks(state: State<'_, AppState>) -> Result<String, String> {
         return Ok(String::new());
     };
 
+    import_files(&state, files, false).await
+}
+
+/// Files dropped on the window: music goes into the downloads and into «Мне
+/// нравится» at once, and a video gives up its sound track. Anything else
+/// dropped along with them is skipped and counted.
+#[tauri::command]
+async fn import_dropped(paths: Vec<PathBuf>, state: State<'_, AppState>) -> Result<String, String> {
+    let (files, other): (Vec<PathBuf>, Vec<PathBuf>) = paths.into_iter().partition(|path| {
+        path.is_file()
+            && path
+                .file_name()
+                .is_some_and(|name| import::importable(&name.to_string_lossy()))
+    });
+    if files.is_empty() {
+        return Err("это не музыка и не видео — перетащите mp3, flac, m4a, ogg, wav, mp4, mkv или webm".to_string());
+    }
+    let report = import_files(&state, files, true).await?;
+    Ok(if other.is_empty() {
+        report
+    } else {
+        format!("{report} · пропущено не-музыки: {}", other.len())
+    })
+}
+
+/// Brings files into the downloads and says how it went. With `like`, every one
+/// of them is also put into «Мне нравится», which for a file of this device's
+/// own needs no account.
+async fn import_files(state: &State<'_, AppState>, files: Vec<PathBuf>, like: bool) -> Result<String, String> {
+    let cache = state.cache().await?;
+    let likes = state.likes().await?;
     let (added_any, report) = tokio::task::spawn_blocking(move || {
         let mut added = 0usize;
         let mut known = 0usize;
         let mut failed: Vec<String> = Vec::new();
         for file in files {
             match import::from_path(&cache, &file) {
-                Ok(imported) if imported.already_there => known += 1,
-                Ok(_) => added += 1,
+                Ok(imported) => {
+                    if like {
+                        likes.like_local(&imported.track);
+                    }
+                    if imported.already_there {
+                        known += 1;
+                    } else {
+                        added += 1;
+                    }
+                }
                 Err(err) => failed.push(format!("{err:#}")),
             }
         }
@@ -1003,6 +1044,9 @@ async fn import_tracks(state: State<'_, AppState>) -> Result<String, String> {
         }
         if known > 0 {
             parts.push(format!("уже было: {known}"));
+        }
+        if like && added + known > 0 {
+            parts.push("и в «Мне нравится»".to_string());
         }
         if !failed.is_empty() {
             parts.push(format!("не вышло: {} ({})", failed.len(), failed.join("; ")));
@@ -1022,10 +1066,34 @@ async fn import_tracks(state: State<'_, AppState>) -> Result<String, String> {
     // room would not hear about the new tracks until something else changed the
     // disk. No session is fine: the next one reads the disk when it starts.
     if added_any {
-        let _ = send(&state, Command::CacheChanged).await;
+        let _ = send(state, Command::CacheChanged).await;
     }
 
     Ok(report)
+}
+
+/// Gives a downloaded track another title or artist, here and in «Мне
+/// нравится». Only this device's lists change: a room that already queued the
+/// track keeps the name it was queued under.
+#[tauri::command]
+async fn edit_track(
+    id: String,
+    title: String,
+    artist: String,
+    state: State<'_, AppState>,
+) -> Result<TrackRef, String> {
+    let cache = state.cache().await?;
+    let likes = state.likes().await?;
+    let track = tokio::task::spawn_blocking(move || {
+        let track = cache.retitle(&id, &title, &artist)?;
+        likes.rename(&track);
+        anyhow::Ok(track)
+    })
+    .await
+    .map_err(fail)?
+    .map_err(fail)?;
+    let _ = send(&state, Command::CacheChanged).await;
+    Ok(track)
 }
 
 /// This device's offline library, newest first.
@@ -1074,11 +1142,15 @@ async fn like(
     liked: bool,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    let api = state.api().await?;
+    let api = if ymsync::likes::is_local(&track.track_id) {
+        None
+    } else {
+        Some(state.api().await?)
+    };
     state
         .likes()
         .await?
-        .set(&api, &track, liked)
+        .set(api.as_deref(), &track, liked)
         .await
         .map_err(fail)
 }
@@ -1235,6 +1307,8 @@ fn main() {
             set_audio_output,
             set_volume,
             set_show_drift,
+            import_dropped,
+            edit_track,
             history,
             clear_history,
             similar,
