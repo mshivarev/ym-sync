@@ -164,3 +164,26 @@ async fn a_track_travels_through_the_cloud_room() {
     let refused = share::fetch_from_peer(&http, &via, "wrong", "local_abc").await;
     assert!(format!("{:#}", refused.unwrap_err()).contains("401"));
 }
+
+/// A listener stays in a cloud room for as long as it likes: the clock
+/// answers keep coming, so the link never falls silent and is never given up.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn a_listener_stays_in_the_cloud_room() {
+    let (link, room) = room_link("s");
+    let (alice, mut events) = join(&link, &room, "stay-secret", "Алиса").await.expect("join");
+    let started = std::time::Instant::now();
+    let mut last_rtt = None;
+    while started.elapsed() < Duration::from_secs(60) {
+        match tokio::time::timeout(Duration::from_secs(1), events.recv()).await {
+            Ok(None) => panic!("the link died after {:?}", started.elapsed()),
+            _ => {}
+        }
+        if let Some(rtt) = alice.clock().rtt_ms()
+            && last_rtt != Some(rtt)
+        {
+            println!("{:>5.1}s rtt {rtt} ms", started.elapsed().as_secs_f32());
+            last_rtt = Some(rtt);
+        }
+    }
+}
