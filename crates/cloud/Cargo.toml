@@ -18,6 +18,8 @@ futures-util = { version = "0.3.34", default-features = false, features = ["std"
 serde_json = "1.0.151"
 sha2 = "0.10.9"
 hex = "0.4.3"
+futures-channel = "0.3"
+web-sys = { version = "0.3", features = ["WebSocket", "BinaryType"] }
 ymsync-proto = { path = "../proto" }
 ymsync-room = { path = "../room" }
 

@@ -609,7 +609,7 @@ pub fn check_hello(msg: ClientMsg, token: &str) -> Result<Hello, (&'static str, 
                 ));
             }
             if !secret_eq(token, &given) {
-                return Err(("unauthorized", "bad room token".to_string()));
+                return Err(("unauthorized", "неверный пароль комнаты".to_string()));
             }
             if room.is_empty() || room.len() > MAX_ROOM_LEN {
                 return Err(("bad_room", "room must be 1..=64 characters".to_string()));

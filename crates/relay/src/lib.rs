@@ -406,7 +406,7 @@ async fn serve(
     // A plain request for a track, rather than a player arriving.
     if let Some(head) = peek_head(&stream).await
         && !head.upgrade
-        && head.path.starts_with("/via/")
+        && room_prefix_stripped(&head.path).starts_with("/via/")
     {
         return carry(stream, head, &rooms, &token, &carrier).await;
     }
@@ -627,9 +627,18 @@ fn parse_head(head: &[u8]) -> Option<HttpHead> {
     })
 }
 
+/// A link names the room in its path, `/r/<room>`, which says nothing to the
+/// relay: it serves every room on one port.
+fn room_prefix_stripped(path: &str) -> &str {
+    match path.strip_prefix("/r/") {
+        Some(rest) => rest.find('/').map_or("", |at| &rest[at..]),
+        None => path,
+    }
+}
+
 /// `/via/<peer>/t/<track>`, as the peer and the track.
 fn via_path(path: &str) -> Option<(u64, String)> {
-    let rest = path.strip_prefix("/via/")?;
+    let rest = room_prefix_stripped(path).strip_prefix("/via/")?;
     let (peer, track) = rest.split_once("/t/")?;
     let peer = peer.parse().ok()?;
     let valid = !track.is_empty()

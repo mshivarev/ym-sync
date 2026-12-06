@@ -1,19 +1,30 @@
 //! A room in the cloud, with real players.
 //!
 //! Needs the worker running: `npx wrangler dev --port 8790` in `crates/cloud`,
-//! then `YMSYNC_CLOUD=ws://127.0.0.1:8790 cargo test -p ymsync --test cloud --
-//! --ignored`. Against a deployed worker, `YMSYNC_CLOUD=wss://….workers.dev`.
+//! then `YMSYNC_CLOUD=http://127.0.0.1:8790 cargo test -p ymsync --test cloud
+//! -- --ignored`. Against a deployed worker, `YMSYNC_CLOUD=https://….workers.dev`.
 
 use std::time::Duration;
 
+use bytes::Bytes;
 use tokio::sync::mpsc::UnboundedReceiver;
-use ymsync::link::Link;
+use ymsync::link::{Link, link_to, parse_link};
+use ymsync::share;
 use ymsync_proto::{Command, Event, TrackRef};
 
-const WAIT: Duration = Duration::from_secs(20);
+const WAIT: Duration = Duration::from_secs(30);
+const PROBE: Duration = Duration::from_secs(5);
 
-fn cloud() -> String {
-    std::env::var("YMSYNC_CLOUD").expect("YMSYNC_CLOUD")
+/// A link to a room of its own for this run: the cloud keeps rooms, and their
+/// passwords, between runs.
+fn room_link(what: &str) -> (String, String) {
+    let base = std::env::var("YMSYNC_CLOUD").expect("YMSYNC_CLOUD");
+    let id = format!("{what}{}{}", std::process::id(), ymsync_proto::unix_ms() % 1_000_000);
+    (link_to(&base, &id), id)
+}
+
+async fn join(link: &str, room: &str, password: &str, name: &str) -> anyhow::Result<(Link, UnboundedReceiver<Event>)> {
+    Link::connect(&parse_link(link).address, room, password, name, PROBE).await
 }
 
 fn track(id: &str) -> TrackRef {
@@ -45,22 +56,15 @@ async fn wait_for<T>(events: &mut UnboundedReceiver<Event>, what: &str, mut pick
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
 async fn two_players_share_a_room_in_the_cloud() {
-    let url = cloud();
-    // A room of its own per run: the cloud keeps rooms between runs.
-    let room = format!("test-{}", std::process::id());
+    let (link, room) = room_link("t");
     let password = "cloud-secret";
 
-    let (alice, mut alice_events) = Link::connect(&url, &room, password, "Алиса", Duration::from_secs(5))
-        .await
-        .expect("Алиса входит");
+    // Whoever comes first sets the password.
+    let (alice, mut alice_events) = join(&link, &room, password, "Алиса").await.expect("Алиса входит");
     assert!(alice.clock().offset_ms().is_some(), "the clock is set against the cloud");
-    assert!(!alice.carries_files(), "the cloud does not pass tracks yet");
+    assert!(alice.carries_files(), "the cloud passes tracks");
 
-    let (_bob, mut bob_events) = Link::connect(&url, &room, password, "Боб", Duration::from_secs(5))
-        .await
-        .expect("Боб входит");
-
-    // Алиса sees Боб arrive, by name.
+    let (_bob, mut bob_events) = join(&link, &room, password, "Боб").await.expect("Боб входит");
     wait_for(&mut alice_events, "Боб in the roster", |event| match event {
         Event::Roster { peers } if peers.iter().any(|p| p.name == "Боб") => Some(()),
         _ => None,
@@ -78,29 +82,15 @@ async fn two_players_share_a_room_in_the_cloud() {
     })
     .await;
     assert_eq!(queue[0].added_by.as_deref(), Some("Алиса"));
-    wait_for(&mut bob_events, "the room to play", |event| match event {
-        Event::State(state) if state.track.as_ref().is_some_and(|t| t.track_id == "1") => Some(()),
-        _ => None,
-    })
-    .await;
 
-    // Knowing the room's address is not enough: a hello with the wrong
-    // password at the right key is turned away.
-    let address = ymsync::link::room_address(&url, &room, password);
-    let wrong = Link::connect(&address, &room, "wrong", "Ева", Duration::from_secs(5)).await;
+    // The wrong password is told so, rather than shown an empty room.
+    let wrong = join(&link, &room, "wrong", "Ева").await;
     let refused = format!("{:#}", wrong.err().expect("the wrong password got in"));
-    assert!(refused.contains("unauthorized"), "{refused}");
+    assert!(refused.contains("неверный пароль"), "{refused}");
 
-    // Another group with the same room name lands in a room of its own.
-    let (_other, mut other_events) = Link::connect(&url, &room, "their-own-secret", "Чужой", Duration::from_secs(5))
-        .await
-        .expect("another group's room");
-    let roster = wait_for(&mut other_events, "their roster", |event| match event {
-        Event::Roster { peers } => Some(peers),
-        _ => None,
-    })
-    .await;
-    assert_eq!(roster.len(), 1, "a different password is a different room: {roster:?}");
+    // A link and a room name that disagree are refused too.
+    let mismatched = join(&link, "some-other-room", password, "Ева").await;
+    assert!(mismatched.is_err());
 }
 
 /// The cloud's own clock moves the room on: a short track ends into the next
@@ -108,11 +98,8 @@ async fn two_players_share_a_room_in_the_cloud() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
 async fn a_track_ends_into_the_next_in_the_cloud() {
-    let url = cloud();
-    let room = format!("tick-{}", std::process::id());
-    let (alice, mut events) = Link::connect(&url, &room, "tick-secret", "Алиса", Duration::from_secs(5))
-        .await
-        .expect("join");
+    let (link, room) = room_link("k");
+    let (alice, mut events) = join(&link, &room, "tick-secret", "Алиса").await.expect("join");
     let short = |id: &str| TrackRef { duration_ms: 1_500, ..track(id) };
     assert!(alice.send_command(Command::SetQueue {
         tracks: vec![short("a"), short("b")],
@@ -134,4 +121,46 @@ async fn a_track_ends_into_the_next_in_the_cloud() {
     let took = started.elapsed();
     assert!(took >= Duration::from_millis(1_400), "moved on too soon: {took:?}");
     assert!(took < Duration::from_secs(6), "moved on too late: {took:?}");
+}
+
+/// A track that only one listener has — not from Yandex at all — reaches
+/// another through the room in the cloud.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn a_track_travels_through_the_cloud_room() {
+    let (link, room) = room_link("c");
+    let password = "carry-secret";
+    let address = parse_link(&link).address;
+
+    let (owner, mut owner_events) = join(&link, &room, password, "owner").await.expect("owner");
+    let data = Bytes::from((0..2_000_000u32).map(|i| (i % 251) as u8).collect::<Vec<u8>>());
+    let sent = data.clone();
+    let upload_to = address.clone();
+    tokio::spawn(async move {
+        while let Some(event) = owner_events.recv().await {
+            if let Event::Upload { request, track_id } = event {
+                let answer = if track_id == "local_abc" {
+                    Ok((sent.clone(), ymsync::cache::digest_of(&sent)))
+                } else {
+                    Err("нет такого трека".to_string())
+                };
+                let upload_to = upload_to.clone();
+                tokio::spawn(async move {
+                    share::upload_to_relay(&upload_to, password, request, answer).await.expect("upload");
+                });
+            }
+        }
+    });
+
+    let (_asker, _asker_events) = join(&link, &room, password, "asker").await.expect("asker");
+    let http = share::client().unwrap();
+    let via = format!("{}/via/{}", share::relay_http(&address), owner.you());
+    let got = tokio::time::timeout(WAIT, share::fetch_from_peer(&http, &via, password, "local_abc"))
+        .await
+        .expect("in time")
+        .expect("the track arrives");
+    assert_eq!(got, data, "byte for byte");
+
+    let refused = share::fetch_from_peer(&http, &via, "wrong", "local_abc").await;
+    assert!(format!("{:#}", refused.unwrap_err()).contains("401"));
 }

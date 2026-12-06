@@ -101,13 +101,24 @@ pub fn open_likes(cache: &Cache) -> Arc<Likes> {
 
 /// Brings up hosting, sharing and the engine.
 pub async fn start(
-    cfg: &Config,
+    cfg_in: &Config,
     // `None` when this device has no Yandex token; see `engine::Wiring::api`.
     api: Option<Arc<YandexMusic>>,
     player: Arc<dyn Playback>,
     cache: Arc<Cache>,
     likes: Arc<Likes>,
 ) -> Result<Session> {
+    // A link names its room; a bare relay address leaves it to the settings.
+    let mut owned = cfg_in.clone();
+    if !owned.host.enabled
+        && let Some(room) = crate::link::parse_link(&owned.relay).room
+    {
+        owned.room = room;
+    }
+    if owned.room.trim().is_empty() {
+        owned.room = "home".to_string();
+    }
+    let cfg = &owned;
     let room_token = cfg.require_room_token()?.to_string();
 
     // 1. Host the room, if asked. This has to come first: the engine connects
@@ -144,7 +155,8 @@ pub async fn start(
             }
             urls
         });
-        (Some(server), url.clone(), Some(url), Some(relink))
+        // What the others are given is a link: the address and the room.
+        (Some(server), url.clone(), Some(crate::link::link_to(&url, &cfg.room)), Some(relink))
     } else {
         (None, cfg.relay.clone(), None, None)
     };
