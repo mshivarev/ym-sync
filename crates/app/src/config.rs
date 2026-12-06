@@ -49,6 +49,9 @@ pub struct Config {
     /// Playlists pinned to the home screen, in the order they were pinned.
     /// Kept whole, so the tiles draw with no internet.
     pub pinned_playlists: Vec<crate::api::PlaylistInfo>,
+    /// A ym-sync cloud server (a Cloudflare Worker, see `crates/cloud`) new
+    /// rooms are made on. Empty when there is none.
+    pub cloud_url: String,
     pub sync: SyncConfig,
     pub cache: CacheConfig,
     pub share: ShareConfig,
@@ -70,6 +73,7 @@ impl Default for Config {
             output_device: String::new(),
             show_drift: false,
             pinned_playlists: Vec::new(),
+            cloud_url: String::new(),
             sync: SyncConfig::default(),
             cache: CacheConfig::default(),
             share: ShareConfig::default(),

@@ -156,6 +156,8 @@ struct Settings {
     advertise: String,
     /// A hosted room is also opened to the internet.
     internet: bool,
+    /// The cloud server new rooms are made on; empty when there is none.
+    cloud_url: String,
     /// Cached tracks will be offered to the rest of the room over the network.
     sharing: bool,
     cache_dir: String,
@@ -190,6 +192,7 @@ fn settings(state: State<'_, AppState>) -> Settings {
         hosting: cfg.host.enabled,
         advertise: cfg.host.advertise.clone(),
         internet: cfg.host.internet,
+        cloud_url: cfg.cloud_url.clone(),
         sharing: cfg.share.enabled,
         // A path that cannot be worked out is not worth failing the whole window
         // over: the panel simply shows no location.
@@ -231,6 +234,14 @@ fn pin_playlist(
     let list = cfg.pinned_playlists.clone();
     state.remember(cfg)?;
     Ok(list)
+}
+
+/// Remembers the cloud server new rooms are made on.
+#[tauri::command]
+fn set_cloud_url(url: String, state: State<'_, AppState>) -> Result<(), String> {
+    let mut cfg = state.config();
+    cfg.cloud_url = url.trim().trim_end_matches('/').to_string();
+    state.remember(cfg)
 }
 
 /// Shows or hides the drift from the room in the player bar.
@@ -386,18 +397,18 @@ async fn connect(
     let room = room.trim().to_string();
     let password = password.trim().to_string();
     let relay = relay.trim().to_string();
-    if room.is_empty() {
-        return Err("укажите название комнаты".to_string());
-    }
     if password.is_empty() {
-        return Err("укажите пароль комнаты — он должен совпадать у всех участников".to_string());
+        return Err("введите пароль комнаты".to_string());
     }
     if !host && relay.is_empty() {
-        return Err("укажите адрес комнаты или найдите её кнопкой «Комнаты»".to_string());
+        return Err("вставьте ссылку на комнату или найдите её кнопкой «Найти в сети»".to_string());
     }
 
     let mut cfg = state.config();
-    cfg.room = room;
+    // The room's name comes with its link; only hosting keeps one of its own.
+    if !room.is_empty() {
+        cfg.room = room;
+    }
     cfg.room_token = password;
     cfg.host.enabled = host;
     if let Some(internet) = internet {
@@ -429,11 +440,12 @@ async fn connect(
     let snapshot = session.handle().snapshot();
 
     let open_to_internet = cfg.host.enabled && cfg.host.internet;
+    let room_name = if cfg.room.trim().is_empty() { "home".to_string() } else { cfg.room.clone() };
     if let Err(err) = state.remember(cfg) {
         let _ = app.emit("notice", format!("не удалось сохранить настройки: {err}"));
     }
     if open_to_internet && let Some(port) = session.relay_port() {
-        open_funnel(&app, &state.funnel, port);
+        open_funnel(&app, &state.funnel, port, &room_name);
     }
 
     // Push every engine state change to the page, and hand the session back when
@@ -462,14 +474,23 @@ async fn connect(
 }
 
 /// Opens the hosted relay to the internet and tells the page how it goes.
-fn open_funnel(app: &AppHandle, slot: &FunnelSlot, port: u16) {
+fn open_funnel(app: &AppHandle, slot: &FunnelSlot, port: u16, room: &str) {
+    use ymsync::funnel::FunnelState;
+    // What is handed out is a link to the room, not the bare address.
+    let room = room.to_string();
+    let as_link = move |state: FunnelState| match state {
+        FunnelState::Ready { url } => FunnelState::Ready {
+            url: ymsync::link::link_to(&url, &room),
+        },
+        other => other,
+    };
     let funnel = ymsync::funnel::Funnel::start(port);
     let mut states = funnel.state();
-    let _ = app.emit("internet", funnel.current());
+    let _ = app.emit("internet", as_link(funnel.current()));
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         while states.changed().await.is_ok() {
-            let state = states.borrow_and_update().clone();
+            let state = as_link(states.borrow_and_update().clone());
             if app.emit("internet", state).is_err() {
                 break;
             }
@@ -477,6 +498,12 @@ fn open_funnel(app: &AppHandle, slot: &FunnelSlot, port: u16) {
     });
     // Replacing an older one closes it.
     *slot.lock().expect("funnel mutex") = Some(funnel);
+}
+
+/// The room this machine hosts, by the name its link carries.
+fn room_of(state: &AppState) -> String {
+    let room = state.config().room;
+    if room.trim().is_empty() { "home".to_string() } else { room }
 }
 
 fn close_funnel(app: &AppHandle, slot: &FunnelSlot) {
@@ -495,7 +522,7 @@ async fn set_internet(app: AppHandle, on: bool, state: State<'_, AppState>) -> R
     state.remember(cfg)?;
     let port = state.session.lock().await.as_ref().and_then(Session::relay_port);
     match (on, port) {
-        (true, Some(port)) => open_funnel(&app, &state.funnel, port),
+        (true, Some(port)) => open_funnel(&app, &state.funnel, port, &room_of(&state)),
         _ => close_funnel(&app, &state.funnel),
     }
     Ok(())
@@ -545,6 +572,7 @@ async fn tailscale_login(app: AppHandle, state: State<'_, AppState>) -> Result<(
     let funnel = Arc::clone(&state.funnel);
     let slot = Arc::clone(&state.login);
     let internet = state.config().host.internet;
+    let room = room_of(&state);
     tauri::async_runtime::spawn(async move {
         let mut opened = false;
         loop {
@@ -560,7 +588,7 @@ async fn tailscale_login(app: AppHandle, state: State<'_, AppState>) -> Result<(
                 LoginState::Done => {
                     slot.lock().expect("login mutex").take();
                     if internet && let Some(port) = session.lock().await.as_ref().and_then(Session::relay_port) {
-                        open_funnel(&app, &funnel, port);
+                        open_funnel(&app, &funnel, port, &room);
                     }
                     break;
                 }
@@ -1517,6 +1545,7 @@ fn main() {
             set_audio_output,
             set_volume,
             set_show_drift,
+            set_cloud_url,
             import_dropped,
             pin_playlist,
             set_internet,

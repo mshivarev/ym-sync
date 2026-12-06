@@ -1993,6 +1993,12 @@ body.queue-dragging * {
   color: var(--dim);
 }
 
+.pw-error {
+  margin: 0;
+  color: var(--bad);
+  font-size: 13px;
+}
+
 /* ---------- the internet door ---------- */
 
 .internet {

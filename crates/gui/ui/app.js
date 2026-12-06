@@ -9,8 +9,19 @@ const ui = {
   tokenLine: el("token-line"),
   token: el("token"),
   saveToken: el("save-token"),
-  room: el("room"),
-  password: el("password"),
+  roomLink: el("room-link"),
+  roomLinkText: el("room-link-text"),
+  roomLinkCopy: el("room-link-copy"),
+  cloudUrl: el("cloud-url"),
+  cloudCreate: el("cloud-create"),
+  pwDialog: el("pw-dialog"),
+  pwTitle: el("pw-title"),
+  pwInput: el("pw-input"),
+  pwHint: el("pw-hint"),
+  pwError: el("pw-error"),
+  pwOk: el("pw-ok"),
+  pwCancel: el("pw-cancel"),
+  pwForm: el("pw-form"),
   relay: el("relay"),
   advertise: el("advertise"),
   connect: el("connect"),
@@ -257,6 +268,68 @@ let cachedIds = new Set();
 let lanIds = new Set();
 /// What the room was called when we joined it, for the sidebar.
 let roomName = "";
+/// The room this machine hosts, and the last password used; both from the
+/// settings, neither on screen any more: a link names the room, and the
+/// password is asked for in a window.
+let savedRoom = "home";
+let savedPassword = "";
+/// The link the room was entered by, to hand out.
+let currentLink = "";
+
+/// A link to a room at a relay's or a cloud server's address.
+function linkTo(base, room) {
+  return `${base.trim().replace(/\/+$/, "")}/r/${encodeURIComponent(room)}`;
+}
+
+/// The room a link names, if it names one.
+function roomInLink(link) {
+  const match = /\/r\/([^/?#]+)/.exec(link);
+  if (!match) return "";
+  try {
+    return decodeURIComponent(match[1]);
+  } catch {
+    return match[1];
+  }
+}
+
+/// Asks for a room's password in a window. Resolves to the password, or null
+/// when the window is closed without one.
+function askPassword({ title, hint = "", value = "", error = "", button = "Войти" }) {
+  ui.pwTitle.textContent = title;
+  ui.pwHint.textContent = hint;
+  ui.pwError.textContent = error;
+  ui.pwError.classList.toggle("hidden", !error);
+  ui.pwOk.textContent = button;
+  ui.pwInput.value = value;
+  ui.pwDialog.showModal();
+  ui.pwInput.select();
+  return new Promise((resolve) => {
+    const done = (answer) => {
+      ui.pwForm.removeEventListener("submit", onSubmit);
+      ui.pwCancel.removeEventListener("click", onCancel);
+      ui.pwDialog.removeEventListener("cancel", onCancel);
+      ui.pwDialog.close();
+      resolve(answer);
+    };
+    const onSubmit = (event) => {
+      event.preventDefault();
+      const password = ui.pwInput.value.trim();
+      if (password) done(password);
+    };
+    const onCancel = (event) => {
+      event?.preventDefault?.();
+      done(null);
+    };
+    ui.pwForm.addEventListener("submit", onSubmit);
+    ui.pwCancel.addEventListener("click", onCancel);
+    ui.pwDialog.addEventListener("cancel", onCancel);
+  });
+}
+
+/// Whether a refusal was about the password, so it is worth asking again.
+function wrongPassword(error) {
+  return /неверный пароль|unauthorized|bad room token/i.test(String(error));
+}
 /// The cover last drawn in the player, so a snapshot four times a second does not
 /// reload the same picture.
 let coverKey = null;
@@ -428,16 +501,15 @@ async function withRoom(action) {
 
 /// The room-raising half of [`withRoom`]. Answers whether there is a room now.
 async function raiseRoom() {
-  if (!ui.room.value.trim()) ui.room.value = "home";
-  if (!ui.password.value.trim()) ui.password.value = newPassword();
+  if (!savedPassword) savedPassword = newPassword();
 
   const snapshot = await call("connect", {
     host: true,
     internet: ui.internetOn.checked,
     advertise: ui.advertise.value,
     relay: ui.relay.value,
-    room: ui.room.value,
-    password: ui.password.value,
+    room: savedRoom,
+    password: savedPassword,
   });
   if (!snapshot) {
     // Something is wrong with the settings — the room page is where it is fixed.
@@ -445,10 +517,11 @@ async function raiseRoom() {
     return false;
   }
 
-  roomName = ui.room.value;
+  roomName = "на этом ПК";
+  currentLink = snapshot.hosting ?? "";
   setConnected(true);
   render(snapshot);
-  toast(`комната «${roomName}» поднята на этом ПК`);
+  toast("комната поднята на этом ПК");
   return true;
 }
 
@@ -952,6 +1025,8 @@ function setConnected(value) {
     ui.drift.classList.add("hidden");
     ui.wave.classList.add("hidden");
     ui.hosting.classList.add("hidden");
+    ui.roomLink.classList.add("hidden");
+    currentLink = "";
     ui.dlCancel.classList.add("hidden");
     ui.queue.replaceChildren(emptyRow("Очередь пуста — поставьте что-нибудь с главной"));
     ui.queueCount.textContent = "";
@@ -1819,10 +1894,14 @@ function render(snapshot) {
   // its own to show while hosting.
   if (snapshot.hosting) {
     ui.hosting.classList.remove("hidden");
-    ui.hosting.textContent = `комната здесь · ${snapshot.hosting}`;
+    ui.hosting.textContent = "комната на этом ПК";
+    currentLink = snapshot.hosting;
   } else {
     ui.hosting.classList.add("hidden");
   }
+  // The link to hand out, with the password, to whoever should listen.
+  ui.roomLink.classList.toggle("hidden", !currentLink);
+  ui.roomLinkText.textContent = currentLink ? `ссылка для друзей: ${currentLink}` : "";
 
   // The station is a room-wide setting, but only its feeder can refill it, so
   // say which of the two we are looking at.
@@ -2411,34 +2490,111 @@ document.addEventListener("keydown", (event) => {
 });
 
 /// Joins a room, or holds it here. The two buttons differ only in `host`.
-async function enter(button, host) {
-  ui.connect.disabled = true;
-  ui.host.disabled = true;
-  const label = button.textContent;
-  button.textContent = host ? "Поднимаю…" : "Подключаюсь…";
+async function enter(button, host, { creating = false } = {}) {
+  const link = ui.relay.value.trim();
+  if (!host && !link) {
+    toast("вставьте ссылку на комнату");
+    ui.relay.focus();
+    return;
+  }
+  let error = "";
+  // After a refusal the window shows what was typed, so a typo can be fixed.
+  let typed = null;
+  for (;;) {
+    const password = await askPassword(
+      host
+        ? {
+            title: "Пароль для комнаты",
+            hint: "Его нужно будет сообщить тем, кто подключится по ссылке.",
+            value: savedPassword || newPassword(),
+            button: "Поднять комнату",
+          }
+        : creating
+          ? {
+              title: "Пароль для новой комнаты",
+              hint: "Отправьте его вместе со ссылкой тем, кто будет слушать.",
+              value: typed ?? newPassword(),
+              button: "Создать",
+              error,
+            }
+          : {
+              title: "Пароль комнаты",
+              hint: "Его сообщает тот, кто дал ссылку.",
+              value: typed ?? savedPassword,
+              error,
+            },
+    );
+    if (password === null) return;
+    typed = password;
 
-  const snapshot = await call("connect", {
-    host,
-    internet: ui.internetOn.checked,
-    advertise: ui.advertise.value,
-    relay: ui.relay.value,
-    room: ui.room.value,
-    password: ui.password.value,
-  });
+    ui.connect.disabled = true;
+    ui.host.disabled = true;
+    ui.cloudCreate.disabled = true;
+    const label = button.textContent;
+    button.textContent = host ? "Поднимаю…" : "Подключаюсь…";
+    let snapshot = null;
+    let failure = "";
+    try {
+      snapshot = await invoke("connect", {
+        host,
+        internet: ui.internetOn.checked,
+        advertise: ui.advertise.value,
+        relay: link,
+        room: host ? savedRoom : "",
+        password,
+      });
+    } catch (err) {
+      failure = String(err);
+    }
+    button.textContent = label;
+    ui.cloudCreate.disabled = false;
 
-  button.textContent = label;
-  if (snapshot) {
-    roomName = ui.room.value;
-    setConnected(true);
-    render(snapshot);
-    // Whoever hosts stays here: this is where the address to hand out appears.
-    if (!host) showView("home");
-  } else {
+    if (snapshot) {
+      savedPassword = password;
+      roomName = host ? "на этом ПК" : roomInLink(link) || "комната";
+      currentLink = host ? snapshot.hosting ?? "" : link;
+      setConnected(true);
+      render(snapshot);
+      // Whoever hosts or creates stays here: this is where the link to hand
+      // out appears.
+      if (!host && !creating) showView("home");
+      return;
+    }
     setConnected(false);
+    if (!host && wrongPassword(failure)) {
+      error = "Неверный пароль — проверьте и попробуйте ещё раз.";
+      continue;
+    }
+    toast(failure);
+    return;
   }
 }
 
 ui.connect.addEventListener("click", () => enter(ui.connect, false));
+
+/// A new room on the cloud server: a fresh id, a password, and in.
+ui.cloudCreate.addEventListener("click", () => {
+  const base = ui.cloudUrl.value.trim();
+  if (!base) {
+    toast("впишите адрес облачного сервера");
+    ui.cloudUrl.focus();
+    return;
+  }
+  const alphabet = "abcdefghijkmnpqrstuvwxyz23456789";
+  const id = [...crypto.getRandomValues(new Uint8Array(10))].map((b) => alphabet[b % alphabet.length]).join("");
+  ui.relay.value = linkTo(base, id);
+  enter(ui.cloudCreate, false, { creating: true });
+});
+ui.cloudUrl.addEventListener("change", () => call("set_cloud_url", { url: ui.cloudUrl.value }));
+
+ui.roomLinkCopy.addEventListener("click", async () => {
+  try {
+    await navigator.clipboard.writeText(currentLink);
+    toast("ссылка скопирована — отправьте её вместе с паролем");
+  } catch {
+    toast(currentLink);
+  }
+});
 ui.host.addEventListener("click", () => enter(ui.host, true));
 
 /// Stores the Yandex token. The card disappears once there is one.
@@ -2514,8 +2670,7 @@ ui.findRooms.addEventListener("click", async () => {
   ui.rooms.onchange = () => {
     const room = found[Number(ui.rooms.value)];
     if (!room) return;
-    ui.relay.value = room.relay;
-    if (room.room) ui.room.value = room.room;
+    ui.relay.value = room.room ? linkTo(room.relay, room.room) : room.relay;
   };
   toast(`нашлось: ${found.length}`);
 });
@@ -2841,15 +2996,16 @@ ui.update.addEventListener("click", async () => {
   renderPinned();
   // The file supplies the defaults; both buttons then act on what is on screen,
   // and whatever connects is written back.
-  ui.room.value = settings.room;
-  ui.password.value = settings.password;
+  savedRoom = settings.room || "home";
+  savedPassword = settings.password || "";
   ui.relay.value = settings.relay;
+  ui.cloudUrl.value = settings.cloud_url || "";
   ui.advertise.value = settings.advertise;
   ui.internetOn.checked = Boolean(settings.internet);
   renderInternet(await call("internet_state"));
   ui.status.textContent = settings.hosting
-    ? `${settings.room} · в прошлый раз комнату держал этот ПК`
-    : `${settings.room} · ${settings.relay}`;
+    ? "в прошлый раз комнату держал этот ПК"
+    : settings.relay || "не подключено";
 
   fillSettings(settings);
   cacheDir = settings.cache_dir;
