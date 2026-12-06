@@ -1,0 +1,13 @@
+[package]
+name = "ymsync-room"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# The room itself, with no sockets and no runtime: shared by the relay and the
+# Cloudflare Worker, which builds it for wasm.
+[dependencies]
+tracing = "0.1.44"
+ymsync-proto = { version = "0.4.3", path = "../proto" }

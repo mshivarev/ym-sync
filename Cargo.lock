@@ -6040,6 +6040,15 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "ymsync-proto",
+ "ymsync-room",
+]
+
+[[package]]
+name = "ymsync-room"
+version = "0.4.3"
+dependencies = [
+ "tracing",
+ "ymsync-proto",
 ]
 
 [[package]]
