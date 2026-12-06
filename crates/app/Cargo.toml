@@ -80,3 +80,8 @@ ymsync-relay = { version = "0.4.3", path = "../relay", default-features = false 
 # The integration tests put a real relay behind a real `Link`, which is the only
 # way to cover what the client is told when it joins a room already in progress.
 ymsync-relay = { version = "0.4.3", path = "../relay", default-features = false }
+
+# Tailscale Funnel runs as a child process; a Windows job object ends it with
+# the app, even when the app is killed rather than closed.
+[target.'cfg(windows)'.dependencies]
+win32job = "2.1.0"

@@ -119,6 +119,7 @@ fn run_watched<S: Clone + Send + Sync + 'static>(
     })
     .collect();
 
+    tie_to_app(&spawned);
     *child.lock().expect("tailscale mutex") = Some(spawned);
 
     // When the process ends, say how — unless it was told to.
@@ -160,6 +161,49 @@ impl<S> Drop for Watched<S> {
     }
 }
 
+/// Ties a child to the app's lifetime: on Windows, through a job object that
+/// ends it when the app's last handle to the job goes — when the app closes,
+/// crashes or is killed. Elsewhere `Drop` is all there is.
+fn tie_to_app(child: &Child) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use std::sync::OnceLock;
+        static JOB: OnceLock<Option<Mutex<win32job::Job>>> = OnceLock::new();
+        let job = JOB.get_or_init(|| {
+            let job = win32job::Job::create().ok()?;
+            let mut info = win32job::ExtendedLimitInfo::new();
+            info.limit_kill_on_job_close();
+            job.set_extended_limit_info(&info).ok()?;
+            Some(Mutex::new(job))
+        });
+        if let Some(job) = job
+            && let Ok(job) = job.lock()
+            && let Err(err) = job.assign_process(child.as_raw_handle() as isize)
+        {
+            tracing::warn!("could not tie tailscale to the app: {err}");
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = child;
+}
+
+/// Ends Funnels this app started in an earlier run and left behind. Only ours:
+/// the command line has to be exactly the one [`Funnel::start`] uses.
+fn end_stale_funnels() {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let script = format!(
+            "Get-CimInstance Win32_Process -Filter \"Name='tailscale.exe'\" |              Where-Object {{ $_.CommandLine -like '*funnel --https={PUBLIC_PORT} http://127.0.0.1:*' }} |              ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}"
+        );
+        let _ = Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .creation_flags(0x0800_0000)
+            .status();
+    }
+}
+
 fn not_installed<S>(make: impl FnOnce(String, Option<String>) -> S) -> S {
     make(
         "Tailscale не установлен — поставьте его, затем войдите здесь же".to_string(),
@@ -191,6 +235,10 @@ impl Funnel {
                 },
             };
         };
+        // A Funnel left running by an earlier run of the app — one killed
+        // rather than closed, before it tied its children to itself — holds
+        // the port, and a new one is refused with «listener already exists».
+        end_stale_funnels();
         let args = [
             "funnel".to_string(),
             format!("--https={PUBLIC_PORT}"),
@@ -755,6 +803,26 @@ mod tests {
         assert!(verify_signature(&fake).is_err());
         let _ = std::fs::remove_file(&fake);
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// Leaves a Funnel running and exits, as an app that is killed would; the
+    /// shell around it then checks the child is gone. Windows only:
+    /// `cargo test -p ymsync left_behind -- --ignored --nocapture`.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn a_funnel_left_behind_dies_with_the_app() {
+        let dir = std::env::temp_dir().join("ymsync-funnel-orphan");
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("tailscale.cmd");
+        std::fs::write(&script, "@echo off\r\necho https://desk.tail1234.ts.net:8443/\r\nping -n 120 127.0.0.1 >nul\r\n").unwrap();
+        let funnel = Funnel::start_with(Some(script), 8787);
+        let pid = funnel.inner.child.lock().unwrap().as_ref().map(|child| child.id()).unwrap();
+        println!("CHILD_PID={pid}");
+        let wait: u64 = std::env::var("YMSYNC_ORPHAN_WAIT").ok().and_then(|w| w.parse().ok()).unwrap_or(1);
+        std::thread::sleep(std::time::Duration::from_secs(wait));
+        // No stop, no drop: the process just ends — or is killed while waiting.
+        std::mem::forget(funnel);
     }
 
     /// Runs a stand-in for `tailscale` that prints what the real one does, and
