@@ -456,6 +456,11 @@ class Settings(context: Context) {
         get() = prefs.getString(KEY_ROOM, "home")!!
         set(value) = prefs.edit().putString(KEY_ROOM, value).apply()
 
+    /** A ym-sync cloud server new rooms are made on; empty when there is none. */
+    var cloudUrl: String
+        get() = prefs.getString(KEY_CLOUD_URL, "")!!
+        set(value) = prefs.edit().putString(KEY_CLOUD_URL, value).apply()
+
     /** The room's password. Everyone in the room needs the same one. */
     var password: String
         get() = prefs.getString(KEY_ROOM_TOKEN, "")!!
@@ -522,18 +527,12 @@ class Settings(context: Context) {
         if (password.isBlank()) password = newPassword()
     }
 
-    private fun newPassword(): String {
-        val alphabet = "abcdefghijkmnpqrstuvwxyz23456789"
-        val random = java.security.SecureRandom()
-        return (1..12).map { alphabet[random.nextInt(alphabet.length)] }.joinToString("")
-    }
 
     /** What still has to be filled in before a session can start. */
     val missing: List<String>
         get() = buildList {
             if (yandexToken.isBlank()) add("токен Яндекса")
             if (password.isBlank()) add("пароль комнаты")
-            if (room.isBlank()) add("название комнаты")
         }
 
     /**
@@ -572,10 +571,38 @@ class Settings(context: Context) {
             )
             .toString()
 
-    private companion object {
+    companion object {
         const val KEY_RELAY = "relay"
         const val KEY_ROOM = "room"
         const val KEY_ROOM_TOKEN = "room_token"
+        const val KEY_CLOUD_URL = "cloud_url"
+        private const val ALPHABET = "abcdefghijkmnpqrstuvwxyz23456789"
+
+        fun newPassword(): String = random(12)
+
+        /** A new room's id in the cloud: a part of its link nobody could guess. */
+        fun newRoomId(): String = random(10)
+
+        private fun random(length: Int): String {
+            val random = java.security.SecureRandom()
+            return (1..length).map { ALPHABET[random.nextInt(ALPHABET.length)] }.joinToString("")
+        }
+
+        /**
+         * The link to a room at a relay's or a cloud server's address — the name
+         * written as the desktop's `encodeURIComponent` and the core's
+         * `ymsync::link::encode_room` write it, so all three agree.
+         */
+        fun linkTo(base: String, room: String): String {
+            val name = buildString {
+                for (byte in room.toByteArray(Charsets.UTF_8)) {
+                    val c = (byte.toInt() and 0xFF).toChar()
+                    if (c.isLetterOrDigit() && c.code < 128 || c in "-_.!~*'()") append(c)
+                    else append("%%%02X".format(byte.toInt() and 0xFF))
+                }
+            }
+            return "${base.trim().trimEnd('/')}/r/$name"
+        }
         const val KEY_YANDEX_TOKEN = "yandex_token"
         const val KEY_VOLUME = "volume"
         const val KEY_VOLUME_CUBIC = "volume_cubic"

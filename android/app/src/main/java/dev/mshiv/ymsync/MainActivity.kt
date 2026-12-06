@@ -1893,6 +1893,10 @@ private fun RoomScreen(
                 Text("СОВМЕСТНОЕ ПРОСЛУШИВАНИЕ", color = Dim, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                 Text("Комната", fontSize = 30.sp, fontWeight = FontWeight.ExtraBold)
                 StatusLine(snapshot, message)
+                if (running) {
+                    val link = snapshot?.hosting ?: settings.relay
+                    if (link.isNotBlank()) LinkRow(link)
+                }
             }
         }
 
@@ -1909,8 +1913,8 @@ private fun RoomScreen(
                 }
             }
         } else {
-            // Two ways into a room, and the same two fields for both: a room is a
-            // name and a password. Which button you press decides who holds it.
+            // A link and a password: by a link someone gave, by a new room in the
+            // cloud, or holding the room on this phone.
             item { RoomCard(settings, onEnter) }
         }
 
@@ -2031,7 +2035,7 @@ private fun StatusLine(snapshot: Snapshot?, message: String?) {
         // bound, which is why it comes from the snapshot and not the settings.
         snapshot?.hosting?.let {
             Text(
-                "комната здесь · $it",
+                "комната на этом телефоне",
                 color = Accent,
                 style = MaterialTheme.typography.bodyMedium,
                 modifier = Modifier
@@ -2052,35 +2056,80 @@ private fun StatusLine(snapshot: Snapshot?, message: String?) {
     }
 }
 
+/** Which way into a room a password is being asked for. */
+private enum class Way { JOIN, HOST, CREATE }
+
+/** A password window: for what, with what in it, and why it is back. */
+private data class Ask(val way: Way, val value: String, val error: String? = null)
+
 /**
- * Getting into a room: the name and the password, then the two ways in.
+ * Getting into a room: by its link, by making one in the cloud, or by holding
+ * one here. The link names the room; the password is asked for in a window,
+ * and asked again — with what was typed — when the room says it is wrong.
  *
- * «Подключиться» dials the address; «Хостить» runs the room's relay on this phone,
- * which is also what listening with no internet looks like — the queue and the
- * playhead need an authority, and with nothing to dial the phone becomes it.
+ * «Хостить» runs the room's relay on this phone, which is also what listening
+ * with no internet looks like: the queue and the playhead need an authority,
+ * and with nothing to dial the phone becomes it.
  */
 @Composable
 private fun RoomCard(settings: Settings, onEnter: (Boolean) -> Unit) {
-    var room by remember { mutableStateOf(settings.room) }
-    var password by remember { mutableStateOf(settings.password) }
     var relay by remember { mutableStateOf(settings.relay) }
+    var cloudUrl by remember { mutableStateOf(settings.cloudUrl) }
     var searching by remember { mutableStateOf(false) }
     var found by remember { mutableStateOf(emptyList<FoundRoom>()) }
+    var asking by remember { mutableStateOf<Ask?>(null) }
+    // The attempt under way, to ask again if the room refuses the password.
+    var attempt by remember { mutableStateOf<Ask?>(null) }
+    val message by SyncHolder.message.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
+
+    LaunchedEffect(message) {
+        val tried = attempt ?: return@LaunchedEffect
+        if (message?.contains("неверный пароль", ignoreCase = true) == true) {
+            attempt = null
+            asking = tried.copy(error = "Неверный пароль — проверьте и попробуйте ещё раз.")
+        }
+    }
+
+    asking?.let { ask ->
+        PasswordDialog(
+            ask = ask,
+            onDismiss = { asking = null },
+            onSubmit = { password ->
+                asking = null
+                settings.password = password
+                attempt = ask.copy(value = password, error = null)
+                onEnter(ask.way == Way.HOST)
+            },
+        )
+    }
 
     Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
         Card {
-            Text("Комната", fontWeight = FontWeight.Bold, fontSize = 17.sp)
-            Field(room, { room = it; settings.room = it }, "название комнаты")
-            Field(password, { password = it; settings.password = it }, "пароль комнаты")
-            Hint("Название и пароль должны совпадать у всех участников.")
+            Text("Комната в облаке", fontWeight = FontWeight.Bold, fontSize = 17.sp)
+            Hint(
+                "Не нужно держать включённым ни ПК, ни телефон: комната живёт на облачном " +
+                    "сервере. Создайте её и отправьте ссылку и пароль тем, кто будет слушать.",
+            )
+            Field(cloudUrl, { cloudUrl = it; settings.cloudUrl = it.trim() }, "облачный сервер")
+            PrimaryButton("Создать комнату в облаке") {
+                val base = cloudUrl.trim()
+                if (base.isEmpty()) {
+                    SyncHolder.say("впишите адрес облачного сервера")
+                    return@PrimaryButton
+                }
+                relay = Settings.linkTo(base, Settings.newRoomId())
+                settings.relay = relay
+                asking = Ask(Way.CREATE, Settings.newPassword())
+            }
         }
 
         Card {
             Text("Подключиться", fontWeight = FontWeight.Bold, fontSize = 17.sp)
-            Field(relay, { relay = it; settings.relay = it }, "адрес комнаты")
+            Field(relay, { relay = it; settings.relay = it.trim() }, "ссылка на комнату")
+            Hint("Ссылку и пароль даёт тот, кто создал комнату.")
 
-            // Fills the address in from the network, so nobody has to read an IP off
+            // Fills the link in from the network, so nobody has to read an IP off
             // another screen and type it in.
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 GhostButton(if (searching) "Ищу…" else "Найти в сети", AppIcons.Search, enabled = !searching) {
@@ -2102,7 +2151,13 @@ private fun RoomCard(settings: Settings, onEnter: (Boolean) -> Unit) {
                         searching = false
                     }
                 }
-                PrimaryButton("Подключиться") { onEnter(false) }
+                PrimaryButton("Подключиться") {
+                    if (relay.isBlank()) {
+                        SyncHolder.say("вставьте ссылку на комнату")
+                    } else {
+                        asking = Ask(Way.JOIN, settings.password)
+                    }
+                }
             }
 
             found.forEach { candidate ->
@@ -2115,15 +2170,13 @@ private fun RoomCard(settings: Settings, onEnter: (Boolean) -> Unit) {
                         // A relay of another version would refuse us, so it is shown
                         // and disabled rather than hidden: that explains the situation.
                         .clickable(enabled = candidate.compatible) {
-                            relay = candidate.relay
-                            settings.relay = candidate.relay
-                            // An empty name means that relay holds no rooms yet, so the
-                            // name in the field is what will be created.
-                            if (candidate.room.isNotEmpty()) {
-                                room = candidate.room
-                                settings.room = candidate.room
+                            relay = if (candidate.room.isNotEmpty()) {
+                                Settings.linkTo(candidate.relay, candidate.room)
+                            } else {
+                                candidate.relay
                             }
-                            SyncHolder.say("вписал ${candidate.relay}")
+                            settings.relay = relay
+                            SyncHolder.say("вписал ссылку на комнату")
                         }
                         .padding(12.dp),
                 ) {
@@ -2150,11 +2203,68 @@ private fun RoomCard(settings: Settings, onEnter: (Boolean) -> Unit) {
         Card {
             Text("Держать комнату здесь", fontWeight = FontWeight.Bold, fontSize = 17.sp)
             Hint(
-                "Комнату будет держать этот телефон: адрес для остальных появится на этой " +
+                "Комнату будет держать этот телефон: ссылка для остальных появится на этой " +
                     "странице. Так же выглядит и прослушивание скачанного без интернета.",
             )
-            GhostButton("Хостить", AppIcons.Devices) { onEnter(true) }
+            GhostButton("Хостить", AppIcons.Devices) {
+                asking = Ask(Way.HOST, settings.password.ifBlank { Settings.newPassword() })
+            }
         }
+    }
+}
+
+/** The room's password, asked for in a window. */
+@Composable
+private fun PasswordDialog(ask: Ask, onDismiss: () -> Unit, onSubmit: (String) -> Unit) {
+    var password by remember(ask) { mutableStateOf(ask.value) }
+    val (title, hint, button) = when (ask.way) {
+        Way.JOIN -> Triple("Пароль комнаты", "Его сообщает тот, кто дал ссылку.", "Войти")
+        Way.HOST -> Triple("Пароль для комнаты", "Его нужно будет сообщить тем, кто подключится по ссылке.", "Поднять комнату")
+        Way.CREATE -> Triple("Пароль для новой комнаты", "Отправьте его вместе со ссылкой тем, кто будет слушать.", "Создать")
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = Surface2,
+        title = { Text(title) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Field(password, { password = it }, "пароль")
+                Hint(hint)
+                ask.error?.let { Text(it, color = Bad, style = MaterialTheme.typography.bodySmall) }
+            }
+        },
+        confirmButton = {
+            TextButton(enabled = password.isNotBlank(), onClick = { onSubmit(password.trim()) }) {
+                Text(button, color = Accent, fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Отмена", color = Dim) }
+        },
+    )
+}
+
+/** The link to the room, to hand out with the password. */
+@Composable
+private fun LinkRow(link: String) {
+    val context = LocalContext.current
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier.padding(top = 6.dp),
+    ) {
+        Text(
+            "ссылка: $link",
+            color = Good,
+            style = MaterialTheme.typography.bodySmall,
+            modifier = Modifier.weight(1f),
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+        )
+        TextButton(onClick = {
+            val clipboard = context.getSystemService(android.content.ClipboardManager::class.java)
+            clipboard?.setPrimaryClip(android.content.ClipData.newPlainText("ym-sync", link))
+            SyncHolder.say("ссылка скопирована — отправьте её вместе с паролем")
+        }) { Text("Копировать", color = Accent) }
     }
 }
 
