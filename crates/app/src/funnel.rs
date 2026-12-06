@@ -375,6 +375,202 @@ impl Login {
     }
 }
 
+// ---------- installing Tailscale ----------
+
+/// Tailscale's own package site: the index, the installers, their checksums.
+const PACKAGES: &str = "https://pkgs.tailscale.com/stable/";
+
+/// Who must have signed the installer, as Windows reads its signature.
+const SIGNER: &str = "Tailscale Inc";
+
+/// How installing Tailscale is going.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum InstallState {
+    Checking,
+    Downloading { done: u64, total: u64, version: String },
+    Verifying,
+    /// The Windows installer runs; it asks for administrator rights itself.
+    Installing,
+    Done,
+    Failed { message: String },
+}
+
+/// Downloads the current Tailscale for this machine from Tailscale's own site,
+/// checks it, and runs its installer. Windows only.
+///
+/// Checked twice before it runs: the SHA-256 Tailscale publishes beside it,
+/// which catches a damaged download, and the Windows signature, which must be
+/// valid and Tailscale's — what makes it Tailscale's installer and nobody
+/// else's, whatever happened on the way.
+pub async fn install(report: impl Fn(InstallState)) {
+    report(InstallState::Checking);
+    match install_steps(&report).await {
+        Ok(()) => report(InstallState::Done),
+        Err(err) => report(InstallState::Failed {
+            message: format!("{err:#}"),
+        }),
+    }
+}
+
+async fn install_steps(report: &impl Fn(InstallState)) -> anyhow::Result<()> {
+    use anyhow::{Context, bail};
+    let path = download_verified(report).await?;
+
+    report(InstallState::Installing);
+    let installer = path.clone();
+    let code = tokio::task::spawn_blocking(move || {
+        Command::new("msiexec")
+            .arg("/i")
+            .arg(&installer)
+            .args(["/passive", "/norestart"])
+            .status()
+            .map(|status| status.code())
+    })
+    .await
+    .context("установщик")?
+    .context("не удалось запустить установщик Windows")?;
+    let _ = std::fs::remove_file(&path);
+    match code {
+        Some(0) | Some(3010) => Ok(()),
+        Some(1602) => bail!("установка отменена"),
+        Some(1618) => bail!("Windows уже что-то устанавливает — попробуйте через минуту"),
+        Some(code) => bail!("установщик Windows завершился с кодом {code}"),
+        None => bail!("установщик Windows прервался"),
+    }
+}
+
+/// The current installer, downloaded and checked; see [`install`].
+async fn download_verified(report: &impl Fn(InstallState)) -> anyhow::Result<PathBuf> {
+    use anyhow::{Context, bail};
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+
+    if !cfg!(windows) {
+        bail!("сама ставлю Tailscale только на Windows — возьмите его на {DOWNLOAD_URL}");
+    }
+    let http = crate::api::client_builder()
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .build()
+        .context("HTTP-клиент")?;
+
+    let index: serde_json::Value = http
+        .get(format!("{PACKAGES}?mode=json"))
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .context("сайт Tailscale не ответил")?
+        .json()
+        .await
+        .context("сайт Tailscale ответил непонятно")?;
+    let arch = windows_arch();
+    let name = index["MSIs"][arch]
+        .as_str()
+        .with_context(|| format!("на сайте Tailscale нет установщика для {arch}"))?
+        .to_string();
+    let safe = name.ends_with(".msi")
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
+    if !safe {
+        bail!("странное имя установщика: {name}");
+    }
+    let version = index["MSIsVersion"].as_str().unwrap_or_default().to_string();
+
+    let expected = http
+        .get(format!("{PACKAGES}{name}.sha256"))
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .context("не удалось получить контрольную сумму установщика")?
+        .text()
+        .await?
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if expected.len() != 64 || !expected.chars().all(|c| c.is_ascii_hexdigit()) {
+        bail!("контрольная сумма установщика в странном виде");
+    }
+
+    let dir = std::env::temp_dir().join("ymsync-tailscale");
+    std::fs::create_dir_all(&dir).context("временная папка")?;
+    let path = dir.join(&name);
+    let mut response = http
+        .get(format!("{PACKAGES}{name}"))
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .context("не удалось скачать Tailscale")?;
+    let total = response.content_length().unwrap_or(0);
+    let mut file = std::fs::File::create(&path).context("не удалось сохранить установщик")?;
+    let mut hasher = Sha256::new();
+    let mut done = 0u64;
+    let mut reported = 0u64;
+    report(InstallState::Downloading { done, total, version: version.clone() });
+    while let Some(chunk) = response.chunk().await.context("загрузка оборвалась")? {
+        file.write_all(&chunk)?;
+        hasher.update(&chunk);
+        done += chunk.len() as u64;
+        if done - reported >= 1024 * 1024 || done == total {
+            reported = done;
+            report(InstallState::Downloading { done, total, version: version.clone() });
+        }
+    }
+    file.flush()?;
+    drop(file);
+
+    report(InstallState::Verifying);
+    let actual = hex::encode(hasher.finalize());
+    if actual != expected {
+        let _ = std::fs::remove_file(&path);
+        bail!("установщик скачался с ошибкой: контрольная сумма не сошлась");
+    }
+    let checked = path.clone();
+    tokio::task::spawn_blocking(move || verify_signature(&checked))
+        .await
+        .context("проверка подписи")??;
+
+    Ok(path)
+}
+
+/// The installer for this processor, as Tailscale's index names it.
+fn windows_arch() -> &'static str {
+    let native = std::env::var("PROCESSOR_ARCHITEW6432")
+        .or_else(|_| std::env::var("PROCESSOR_ARCHITECTURE"))
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    if native.contains("ARM64") {
+        "arm64"
+    } else if native == "X86" {
+        "x86"
+    } else {
+        "amd64"
+    }
+}
+
+/// Asks Windows whether the file carries a valid signature by Tailscale.
+fn verify_signature(path: &Path) -> anyhow::Result<()> {
+    use anyhow::{Context, bail};
+    let literal = path.display().to_string().replace('\'', "''");
+    let script = format!(
+        "$s = Get-AuthenticodeSignature -LiteralPath '{literal}'; \
+         \"$($s.Status)|$($s.SignerCertificate.Subject)\""
+    );
+    let mut command = Command::new("powershell");
+    command.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    let output = command.output().context("не удалось проверить подпись установщика")?;
+    let said = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let (status, subject) = said.split_once('|').unwrap_or((said.as_str(), ""));
+    if status != "Valid" || !subject.contains(SIGNER) {
+        bail!("подпись установщика не Tailscale ({said}) — ставить не стану");
+    }
+    Ok(())
+}
+
 /// `tailscale`, from an explicit override, the PATH, or where the Windows
 /// installer puts it.
 fn tailscale_binary() -> Option<PathBuf> {
@@ -536,6 +732,29 @@ mod tests {
         );
         assert_eq!(seen.last(), Some(&LoginState::Done), "{seen:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Fetches the real installer from Tailscale's site and checks it — the
+    /// checksum and the Windows signature — without installing anything:
+    /// `cargo test -p ymsync real_installer -- --ignored`.
+    #[test]
+    #[ignore]
+    fn the_real_installer_passes_the_checks() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let path = runtime
+            .block_on(download_verified(&|state| {
+                if !matches!(state, InstallState::Downloading { .. }) {
+                    println!("{state:?}");
+                }
+            }))
+            .expect("downloaded and verified");
+        println!("{} — {} bytes", path.display(), std::fs::metadata(&path).unwrap().len());
+        // And a file that is not Tailscale's is refused.
+        let fake = path.with_file_name("not-tailscale.msi");
+        std::fs::write(&fake, b"not an installer").unwrap();
+        assert!(verify_signature(&fake).is_err());
+        let _ = std::fs::remove_file(&fake);
+        let _ = std::fs::remove_file(&path);
     }
 
     /// Runs a stand-in for `tailscale` that prints what the real one does, and

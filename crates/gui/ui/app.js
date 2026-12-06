@@ -2947,6 +2947,8 @@ ui.internetOn.addEventListener("change", async () => {
 /// What the button under the switch does right now.
 let tsAction = null;
 let signingIn = false;
+/// Tailscale is being downloaded and installed; the line shows how far.
+let installingTailscale = false;
 /// The account's state as last read, and whether a read is under way.
 let accountState = null;
 let checkingTailscale = false;
@@ -2961,7 +2963,7 @@ async function refreshTailscale() {
     ui.tsAccount.classList.add("hidden");
     return;
   }
-  if (signingIn || checkingTailscale) return;
+  if (signingIn || installingTailscale || checkingTailscale) return;
   checkingTailscale = true;
   let account = null;
   try {
@@ -3015,9 +3017,9 @@ function renderAccount(account) {
   let action = "";
   switch (account.state) {
     case "not_installed":
-      text = "Tailscale не установлен на этом ПК. Поставьте его — остальным ничего ставить не нужно.";
-      action = "Скачать";
-      tsAction = () => call("open_external", { url: account.url });
+      text = "Tailscale не установлен на этом ПК. Поставлю его сам с официального сайта — остальным ничего ставить не нужно.";
+      action = "Установить Tailscale";
+      tsAction = () => startTailscaleInstall();
       break;
     case "not_running":
       text = "Tailscale установлен, но не запущен — откройте его из меню «Пуск».";
@@ -3079,6 +3081,59 @@ function renderLogin(state) {
     refreshTailscale();
   }
 }
+
+async function startTailscaleInstall() {
+  installingTailscale = true;
+  ui.tsAccount.className = "ts-account waiting";
+  ui.tsText.textContent = "Готовлюсь к установке Tailscale…";
+  ui.tsAction.classList.add("hidden");
+  ui.tsCancel.classList.add("hidden");
+  if (!(await attempt("tailscale_install"))) {
+    installingTailscale = false;
+    refreshTailscale();
+  }
+}
+
+/// Download, checks and the installer, as they go.
+function renderInstall(state) {
+  ui.tsAccount.classList.remove("hidden");
+  ui.tsAccount.className = "ts-account waiting";
+  ui.tsAction.classList.add("hidden");
+  ui.tsCancel.classList.add("hidden");
+  switch (state.state) {
+    case "checking":
+      installingTailscale = true;
+      ui.tsText.textContent = "Узнаю последнюю версию Tailscale…";
+      break;
+    case "downloading": {
+      installingTailscale = true;
+      const percent = state.total ? Math.floor((state.done / state.total) * 100) : 0;
+      const mb = (state.done / 1024 ** 2).toFixed(0);
+      ui.tsText.textContent = `Скачиваю Tailscale ${state.version} с официального сайта… ${state.total ? `${percent}%` : `${mb} МБ`}`;
+      break;
+    }
+    case "verifying":
+      ui.tsText.textContent = "Проверяю контрольную сумму и подпись Tailscale…";
+      break;
+    case "installing":
+      ui.tsText.textContent = "Устанавливаю — подтвердите запрос Windows на изменения.";
+      break;
+    case "done":
+      installingTailscale = false;
+      toast("Tailscale установлен");
+      refreshTailscale();
+      break;
+    case "failed":
+      installingTailscale = false;
+      ui.tsAccount.className = "ts-account not_installed";
+      ui.tsText.textContent = `Не удалось установить Tailscale: ${state.message}`;
+      ui.tsAction.textContent = "Скачать вручную";
+      tsAction = () => call("open_external", { url: "https://tailscale.com/download" });
+      ui.tsAction.classList.remove("hidden");
+      break;
+  }
+}
+listen("tailscale-install", (event) => renderInstall(event.payload)).catch(() => {});
 
 ui.tsAction.addEventListener("click", () => tsAction?.());
 ui.tsCancel.addEventListener("click", async () => {

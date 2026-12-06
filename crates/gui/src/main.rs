@@ -58,6 +58,8 @@ struct AppState {
     funnel: FunnelSlot,
     /// Signing in to Tailscale, while it is under way.
     login: Arc<std::sync::Mutex<Option<ymsync::funnel::Login>>>,
+    /// Tailscale is being downloaded and installed.
+    installing: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl AppState {
@@ -572,6 +574,25 @@ async fn tailscale_login(app: AppHandle, state: State<'_, AppState>) -> Result<(
                 break;
             }
         }
+    });
+    Ok(())
+}
+
+/// Downloads Tailscale from its own site, checks it and runs its installer.
+/// Progress comes to the window as `tailscale-install` events.
+#[tauri::command]
+fn tailscale_install(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    use std::sync::atomic::Ordering;
+    if state.installing.swap(true, Ordering::SeqCst) {
+        return Err("Tailscale уже устанавливается".to_string());
+    }
+    let installing = Arc::clone(&state.installing);
+    tauri::async_runtime::spawn(async move {
+        ymsync::funnel::install(|progress| {
+            let _ = app.emit("tailscale-install", progress);
+        })
+        .await;
+        installing.store(false, Ordering::SeqCst);
     });
     Ok(())
 }
@@ -1452,6 +1473,7 @@ fn main() {
                 session: SessionSlot::default(),
                 funnel: FunnelSlot::default(),
                 login: Default::default(),
+                installing: Default::default(),
             });
             Ok(())
         })
@@ -1503,6 +1525,7 @@ fn main() {
             tailscale_account,
             tailscale_login,
             tailscale_login_cancel,
+            tailscale_install,
             edit_track,
             history,
             clear_history,
