@@ -2889,11 +2889,15 @@ listen("tauri://drag-drop", async (event) => {
 
 /// What the action button beside the status does right now.
 let internetAction = null;
+/// Where the tunnel stood when last drawn, so a Tailscale that has just become
+/// usable can bring it up.
+let internetKind = "stopped";
 
 /// Draws where Tailscale Funnel stands: opening, waiting for a yes on
 /// Tailscale's page, the address to hand out, or why it did not work.
 function renderInternet(state) {
   const kind = state?.state ?? "stopped";
+  internetKind = kind;
   ui.internet.classList.toggle("hidden", kind === "stopped");
   ui.internet.className = `internet ${kind}${kind === "stopped" ? " hidden" : ""}`;
   internetAction = null;
@@ -2943,19 +2947,64 @@ ui.internetOn.addEventListener("change", async () => {
 /// What the button under the switch does right now.
 let tsAction = null;
 let signingIn = false;
+/// The account's state as last read, and whether a read is under way.
+let accountState = null;
+let checkingTailscale = false;
 
 /// Says where this machine stands with Tailscale, and offers the next step:
 /// install it, start it, sign in — which is also how an account is made.
+///
+/// Quiet on failure: it runs by itself every few seconds while Tailscale is
+/// not ready, and an error toast each time would be noise.
 async function refreshTailscale() {
   if (!ui.internetOn.checked) {
     ui.tsAccount.classList.add("hidden");
     return;
   }
-  if (signingIn) return;
-  const account = await call("tailscale_account");
+  if (signingIn || checkingTailscale) return;
+  checkingTailscale = true;
+  let account = null;
+  try {
+    account = await invoke("tailscale_account");
+  } catch {
+    account = null;
+  } finally {
+    checkingTailscale = false;
+  }
   if (!account || signingIn) return;
+  const before = accountState;
+  accountState = account.state;
   renderAccount(account);
+  // Installed and signed in while a room was already hosted here with the
+  // internet asked for: open it now rather than waiting for another click.
+  if (
+    account.state === "ready" &&
+    before !== null &&
+    before !== "ready" &&
+    connected &&
+    latest?.hosting &&
+    (internetKind === "failed" || internetKind === "stopped")
+  ) {
+    attempt("set_internet", { on: true });
+  }
 }
+
+function roomOnScreen() {
+  return !document.querySelector('[data-view="room"]').classList.contains("hidden");
+}
+
+// Tailscale is installed, started and signed in outside this window, so the
+// line is read again by itself: every few seconds until it is ready, and
+// whenever the window comes back into focus — from the installer, the tray
+// or the browser.
+setInterval(() => {
+  if (roomOnScreen() && ui.internetOn.checked && accountState !== "ready" && !document.hidden) {
+    refreshTailscale();
+  }
+}, 3000);
+window.addEventListener("focus", () => {
+  if (roomOnScreen()) refreshTailscale();
+});
 
 function renderAccount(account) {
   ui.tsAccount.classList.remove("hidden");
