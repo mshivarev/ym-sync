@@ -1330,6 +1330,7 @@ impl Engine {
             player: Arc::clone(&self.player),
             room_token: self.room_token.clone(),
             peers: self.peers_with(track_id),
+            relayed: self.relayed_with(track_id),
             store,
             pinned,
             // Whole-file by default; `start_load` opts the track about to play in.
@@ -1346,24 +1347,47 @@ impl Engine {
     /// point — having already missed the cache — cannot match it. In the small
     /// window after an eviction it can, and then our own file server answers 404
     /// and the fetch moves on, which costs one request on loopback.
-    /// Where a track can be pulled from: neighbours on this network directly,
-    /// then anybody at all through the relay — which is the only way to reach
-    /// a peer over the internet, or for such a peer to reach anybody.
+    /// Where a track can be pulled from before asking Yandex: neighbours on
+    /// this network directly — and through the room, for what Yandex could not
+    /// give anyway: a file of somebody's own, or anything at all when this
+    /// device has no account.
     fn peers_with(&self, track_id: &str) -> Vec<String> {
+        let mut direct: Vec<String> = self
+            .holders(track_id)
+            .filter(|share| !share.endpoint.is_empty() && !self.over_internet)
+            .map(|share| share.endpoint.clone())
+            .collect();
+        if crate::likes::is_local(track_id) || self.api.is_none() {
+            direct.extend(self.through_room(track_id));
+        }
+        direct
+    }
+
+    /// Through the room, for when Yandex says no; see [`Fetch::relayed`].
+    fn relayed_with(&self, track_id: &str) -> Vec<String> {
+        if crate::likes::is_local(track_id) || self.api.is_none() {
+            return Vec::new();
+        }
+        self.through_room(track_id)
+    }
+
+    fn holders<'a>(&'a self, track_id: &'a str) -> impl Iterator<Item = &'a PeerShare> + 'a {
+        self.shares
+            .iter()
+            .filter(move |share| share.tracks.iter().any(|id| id == track_id))
+    }
+
+    /// Everybody else holding the track, by way of the room.
+    fn through_room(&self, track_id: &str) -> Vec<String> {
+        if !self.link.carries_files() {
+            return Vec::new();
+        }
         let me = self.link.you();
         let base = share::relay_http(&self.relay_url);
-        let mut direct = Vec::new();
-        let mut through_relay = Vec::new();
-        for share in self.shares.iter().filter(|share| share.tracks.iter().any(|id| id == track_id)) {
-            if !share.endpoint.is_empty() && !self.over_internet {
-                direct.push(share.endpoint.clone());
-            }
-            if self.link.carries_files() && share.peer != me {
-                through_relay.push(format!("{base}/via/{}", share.peer));
-            }
-        }
-        direct.extend(through_relay);
-        direct
+        self.holders(track_id)
+            .filter(|share| share.peer != me)
+            .map(|share| format!("{base}/via/{}", share.peer))
+            .collect()
     }
 
     /// Somebody wants one of this device's tracks through the relay: send it,
@@ -2299,8 +2323,12 @@ struct Fetch {
     player: Arc<dyn Playback>,
     /// The room's secret, which the peers' file servers check.
     room_token: String,
-    /// Endpoints that say they hold this track.
+    /// Endpoints that say they hold this track, tried before Yandex.
     peers: Vec<String>,
+    /// The same, reached through the room's relay or cloud: tried only when
+    /// Yandex does not give the track — passing a whole track through the room
+    /// is slower than fetching it, and in the cloud it spends the room's quota.
+    relayed: Vec<String>,
     /// Keep the bytes on disk even when they came from Yandex.
     store: bool,
     /// Mark what is stored as a deliberate download, safe from eviction.
@@ -2396,7 +2424,22 @@ async fn fetch_source(fetch: &Fetch, want: &TrackRef) -> Result<Fetched, LoadFai
 
     let (track, url) = match yandex_stream(api, id).await {
         Ok(pair) => pair,
-        Err(err) => return Err(LoadFailure::from_yandex(&err, peer_error)),
+        Err(err) => {
+            // Somebody in the room may still have it — an account elsewhere,
+            // with other rights. Through the room is slower, so it comes last.
+            if !fetch.relayed.is_empty()
+                && let Ok((source, stored)) = from_endpoints(fetch, want, &fetch.relayed).await
+            {
+                return Ok(Fetched {
+                    track: want.clone(),
+                    source,
+                    origin: Origin::Peer,
+                    stored,
+                    stream: None,
+                });
+            }
+            return Err(LoadFailure::from_yandex(&err, peer_error));
+        }
     };
 
     // Straight through, without ever holding the whole track, when nothing needs
@@ -2553,8 +2596,12 @@ async fn from_cache(fetch: &Fetch, track_id: &str) -> Result<AudioSource> {
 /// reasons: fetching them *was* the download the user asked for, and a streaming
 /// backend has nothing to play from until they are a file on disk.
 async fn from_peers(fetch: &Fetch, want: &TrackRef) -> Result<(AudioSource, bool)> {
+    from_endpoints(fetch, want, &fetch.peers).await
+}
+
+async fn from_endpoints(fetch: &Fetch, want: &TrackRef, endpoints: &[String]) -> Result<(AudioSource, bool)> {
     let mut last: Option<anyhow::Error> = None;
-    for endpoint in &fetch.peers {
+    for endpoint in endpoints {
         let pulled = share::fetch_from_peer(
             &fetch.http,
             endpoint,
@@ -2647,8 +2694,25 @@ async fn download(fetch: &Fetch, want: &TrackRef) -> Result<(Origin, Insertion)>
     }
 
     let api = fetch.api.as_ref().context(NO_TOKEN)?;
-    let (track, url) = yandex_stream(api, id).await?;
-    let data = api.fetch_track(&url).await?;
+    let from_yandex = async {
+        let (track, url) = yandex_stream(api, id).await?;
+        let data = api.fetch_track(&url).await?;
+        anyhow::Ok((track, data))
+    };
+    let (track, data) = match from_yandex.await {
+        Ok(found) => found,
+        Err(err) => {
+            for endpoint in &fetch.relayed {
+                if let Ok(data) = share::fetch_from_peer(&fetch.http, endpoint, &fetch.room_token, id).await {
+                    let insertion = store(fetch, want, &data)
+                        .await
+                        .context("не удалось сохранить трек на устройство")?;
+                    return Ok((Origin::Peer, insertion));
+                }
+            }
+            return Err(err);
+        }
+    };
     let insertion = store(fetch, &track, &data)
         .await
         .context("не удалось сохранить трек на устройство")?;
