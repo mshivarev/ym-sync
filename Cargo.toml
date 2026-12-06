@@ -1,5 +1,7 @@
 [workspace]
 resolver = "3"
+# Built for wasm by wrangler, with its own lockfile; see crates/cloud.
+exclude = ["crates/cloud"]
 members = ["crates/proto", "crates/room", "crates/relay", "crates/app", "crates/gui", "crates/android"]
 
 [workspace.package]

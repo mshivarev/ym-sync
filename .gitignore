@@ -21,3 +21,8 @@
 
 # Built artifacts for hand-installing
 /dist
+
+# The Cloudflare Worker: wasm build output and wrangler state
+/crates/cloud/target
+/crates/cloud/build
+/crates/cloud/.wrangler

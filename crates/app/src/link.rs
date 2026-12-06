@@ -103,8 +103,9 @@ impl Link {
         name: &str,
         probe_every: Duration,
     ) -> Result<(Self, mpsc::UnboundedReceiver<Event>)> {
+        let address = room_address(relay, room, room_token);
         let (ws, _response) =
-            tokio::time::timeout(HANDSHAKE_TIMEOUT, tokio_tungstenite::connect_async(relay))
+            tokio::time::timeout(HANDSHAKE_TIMEOUT, tokio_tungstenite::connect_async(address.as_str()))
                 .await
                 .map_err(|_| anyhow!("релей {relay} не ответил за {HANDSHAKE_TIMEOUT:?}"))?
                 .with_context(|| format!("connecting to the relay at {relay}"))?;
@@ -427,6 +428,32 @@ async fn next_server_msg(read: &mut WsRead, timeout: Duration) -> Result<ServerM
     }
 }
 
+/// The room a name and a password make, as a room in the cloud is found: the
+/// SHA-256 of the two, so two groups that both say «home» land in different
+/// rooms and the password never travels in a URL. The cloud computes the same;
+/// see `crates/cloud`.
+pub fn room_key(room: &str, token: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(room.as_bytes());
+    hasher.update(b"
+");
+    hasher.update(token.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+/// Where to open the WebSocket: the relay's address with `/r/<room key>` after
+/// it, unless the address already has a path of its own. A relay on this
+/// network or behind Funnel ignores the path; the cloud picks the room by it.
+pub fn room_address(relay: &str, room: &str, token: &str) -> String {
+    let relay = relay.trim().trim_end_matches('/');
+    let after_scheme = relay.split_once("://").map_or(relay, |(_, rest)| rest);
+    if after_scheme.contains('/') {
+        return relay.to_string();
+    }
+    format!("{relay}/r/{}", room_key(room, token))
+}
+
 fn client_name() -> String {
     format!(
         "ymsync/{} {}",
@@ -438,6 +465,25 @@ fn client_name() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The cloud checks the same vector; see `crates/cloud`.
+    #[test]
+    fn the_room_key_is_the_hash_of_name_and_password() {
+        assert_eq!(
+            room_key("home", "secret"),
+            "39699d7e5006bd75f0e05c9d375e7695bf68c472ad00c5e91a7605cd5ef796c7"
+        );
+        assert_eq!(
+            room_address("wss://ymsync.example.workers.dev", "home", "secret"),
+            "wss://ymsync.example.workers.dev/r/39699d7e5006bd75f0e05c9d375e7695bf68c472ad00c5e91a7605cd5ef796c7"
+        );
+        assert_eq!(
+            room_address("ws://192.168.1.10:8787/", "home", "secret"),
+            "ws://192.168.1.10:8787/r/39699d7e5006bd75f0e05c9d375e7695bf68c472ad00c5e91a7605cd5ef796c7"
+        );
+        // An address with a path of its own is used as it is.
+        assert_eq!(room_address("wss://host/custom", "home", "secret"), "wss://host/custom");
+    }
 
     #[test]
     fn clock_has_no_estimate_until_a_probe_lands() {

@@ -1,0 +1,30 @@
+[package]
+name = "ymsync-cloud"
+version = "0.4.3"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+# The room as a Cloudflare Worker: one Durable Object per room, running the
+# same `ymsync-room` the relay runs. Built for wasm by `wrangler`; kept out of
+# the main workspace, which builds for the desktop and Android.
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+worker = "0.9.0"
+wasm-bindgen-futures = "0.4"
+futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
+serde_json = "1.0.151"
+sha2 = "0.10.9"
+hex = "0.4.3"
+ymsync-proto = { path = "../proto" }
+ymsync-room = { path = "../room" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+
+# A workspace of its own: see the note above.
+[workspace]

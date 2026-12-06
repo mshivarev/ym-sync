@@ -23,12 +23,20 @@ pub use sync::{Correction, SyncParams, decide, target_position_ms, trust_clock};
 /// The offset between two machines' wall clocks is estimated separately (see
 /// [`clock`]), so a wall clock is good enough here and, unlike
 /// [`std::time::Instant`], is comparable across processes.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub fn unix_ms() -> i64 {
     use std::time::{SystemTime, UNIX_EPOCH};
     match SystemTime::now().duration_since(UNIX_EPOCH) {
         Ok(d) => d.as_millis() as i64,
         Err(err) => -(err.duration().as_millis() as i64),
     }
+}
+
+/// In a Cloudflare Worker there is no system clock to ask: the platform's
+/// `Date.now()` is the time.
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub fn unix_ms() -> i64 {
+    js_sys::Date::now() as i64
 }
 
 /// Length-independent-time comparison of two secrets, so a wrong token leaks

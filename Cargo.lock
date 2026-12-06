@@ -6023,6 +6023,7 @@ dependencies = [
 name = "ymsync-proto"
 version = "0.4.3"
 dependencies = [
+ "js-sys",
  "serde",
  "serde_json",
 ]
