@@ -236,6 +236,32 @@ fn pin_playlist(
     Ok(list)
 }
 
+/// Puts a ym-sync cloud server up on the person's own Cloudflare account with
+/// their API token, and keeps its address as the server new rooms are made on.
+/// Progress comes as `cloud-deploy` events. The token is used for this and not
+/// kept.
+#[tauri::command]
+async fn cloud_deploy(app: AppHandle, token: String, state: State<'_, AppState>) -> Result<String, String> {
+    let worker = ymsync::cloudflare::Worker {
+        module: include_bytes!("../../cloud/dist/index.js"),
+        wasm: include_bytes!("../../cloud/dist/index_bg.wasm"),
+    };
+    let progress = app.clone();
+    let url = ymsync::cloudflare::deploy(&token, worker, move |step| {
+        let _ = progress.emit("cloud-deploy", step);
+    })
+    .await
+    .map_err(|err| {
+        let message = format!("{err:#}");
+        let _ = app.emit("cloud-deploy", ymsync::cloudflare::DeployState::Failed { message: message.clone() });
+        message
+    })?;
+    let mut cfg = state.config();
+    cfg.cloud_url = url.clone();
+    state.remember(cfg)?;
+    Ok(url)
+}
+
 /// Remembers the cloud server new rooms are made on.
 #[tauri::command]
 fn set_cloud_url(url: String, state: State<'_, AppState>) -> Result<(), String> {
@@ -637,7 +663,11 @@ fn tailscale_login_cancel(state: State<'_, AppState>) {
 /// to sign in, and where to allow Funnel. Nothing else is let through.
 #[tauri::command]
 fn open_external(url: String) -> Result<(), String> {
-    let allowed = ["https://tailscale.com/", "https://login.tailscale.com/"];
+    let allowed = [
+        "https://tailscale.com/",
+        "https://login.tailscale.com/",
+        "https://dash.cloudflare.com/",
+    ];
     if !allowed.iter().any(|prefix| url.starts_with(prefix)) || url.chars().any(|c| c.is_whitespace() || c == '"') {
         return Err("эту ссылку приложение не открывает".to_string());
     }
@@ -1546,6 +1576,7 @@ fn main() {
             set_volume,
             set_show_drift,
             set_cloud_url,
+            cloud_deploy,
             import_dropped,
             pin_playlist,
             set_internet,

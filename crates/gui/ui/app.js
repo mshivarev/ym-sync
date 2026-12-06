@@ -14,6 +14,10 @@ const ui = {
   roomLinkCopy: el("room-link-copy"),
   cloudUrl: el("cloud-url"),
   cloudCreate: el("cloud-create"),
+  ownServer: el("own-server"),
+  cfToken: el("cf-token"),
+  cfDeploy: el("cf-deploy"),
+  cfProgress: el("cf-progress"),
   pwDialog: el("pw-dialog"),
   pwTitle: el("pw-title"),
   pwInput: el("pw-input"),
@@ -2586,6 +2590,42 @@ ui.cloudCreate.addEventListener("click", () => {
   enter(ui.cloudCreate, false, { creating: true });
 });
 ui.cloudUrl.addEventListener("change", () => call("set_cloud_url", { url: ui.cloudUrl.value }));
+
+// Cloudflare's own pages, for the two steps only a person can take.
+for (const button of ui.ownServer.querySelectorAll("[data-open]")) {
+  button.addEventListener("click", () => call("open_external", { url: button.dataset.open }));
+}
+
+/// Puts a cloud server up on the person's own Cloudflare account.
+ui.cfDeploy.addEventListener("click", async () => {
+  const token = ui.cfToken.value.trim();
+  if (!token) {
+    toast("вставьте токен Cloudflare");
+    ui.cfToken.focus();
+    return;
+  }
+  ui.cfDeploy.disabled = true;
+  ui.cfProgress.textContent = "Проверяю токен…";
+  const url = await call("cloud_deploy", { token });
+  ui.cfDeploy.disabled = false;
+  if (!url) return;
+  ui.cfToken.value = "";
+  ui.cloudUrl.value = url;
+  ui.ownServer.open = false;
+  toast("свой облачный сервер готов — можно создавать комнаты");
+});
+
+listen("cloud-deploy", (event) => {
+  const step = event.payload;
+  ui.cfProgress.textContent =
+    {
+      checking: "Проверяю токен и аккаунт…",
+      uploading: "Загружаю сервер в Cloudflare…",
+      waiting: `Сервер загружен (${step.url}), Cloudflare выпускает сертификат — обычно меньше минуты…`,
+      done: `Готово: ${step.url}`,
+      failed: `Не вышло: ${step.message}`,
+    }[step.state] ?? "";
+}).catch(() => {});
 
 ui.roomLinkCopy.addEventListener("click", async () => {
   try {

@@ -1,7 +1,11 @@
 # ym-sync rooms in the cloud. Deploy with `npx wrangler deploy` from this
 # folder after `npx wrangler login`; try it locally with `npx wrangler dev`.
 # Runs on the free Workers plan: Durable Objects there must be SQLite-backed,
-# hence `new_sqlite_classes`, though the room keeps nothing on disk.
+# hence `new_sqlite_classes`; a room keeps its password's hash there.
+#
+# The desktop app carries the built worker in `dist/` and puts it on people's
+# own accounts itself (see `ymsync::cloudflare`). After changing `src/`, build
+# and copy it there: `npx wrangler build && cp build/index.js build/index_bg.wasm dist/`.
 name = "ymsync"
 main = "build/worker/shim.mjs"
 compatibility_date = "2026-11-01"

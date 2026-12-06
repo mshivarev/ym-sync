@@ -9,6 +9,7 @@
 pub mod albums;
 pub mod api;
 pub mod cache;
+pub mod cloudflare;
 pub mod config;
 pub mod discover;
 pub mod engine;

@@ -377,6 +377,21 @@
           <div class="row">
             <button id="cloud-create" class="btn primary">Создать комнату в облаке</button>
           </div>
+          <details id="own-server" class="own-server">
+            <summary>Свой облачный сервер — бесплатно, на вашем аккаунте Cloudflare</summary>
+            <ol class="steps">
+              <li>Заведите аккаунт Cloudflare и подтвердите почту. Карта не нужна.
+                <button type="button" class="chip-btn small" data-open="https://dash.cloudflare.com/sign-up">Регистрация</button></li>
+              <li>Создайте токен: «Create Token» → шаблон «Edit Cloudflare Workers» → «Use template» → «Continue to summary» → «Create Token». Скопируйте его.
+                <button type="button" class="chip-btn small" data-open="https://dash.cloudflare.com/profile/api-tokens">Страница токенов</button></li>
+              <li>Вставьте токен — остальное приложение сделает само. Токен нигде не сохраняется.</li>
+            </ol>
+            <div class="row">
+              <input id="cf-token" class="field" type="password" placeholder="токен Cloudflare" autocomplete="off" />
+              <button id="cf-deploy" class="btn">Создать сервер</button>
+            </div>
+            <p class="hint" id="cf-progress"></p>
+          </details>
         </div>
 
         <div class="grid2">

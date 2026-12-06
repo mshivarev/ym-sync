@@ -50,7 +50,7 @@ base64 = "0.22.1"
 quick-xml = { version = "0.41.0", features = ["serialize"] }
 # `form` is for the two «Мне нравится» endpoints: they are the only writes this
 # app makes, and Yandex takes them as a urlencoded form rather than as JSON.
-reqwest = { version = "0.13.4", default-features = false, features = ["json", "http2", "charset", "system-proxy", "query", "form"] }
+reqwest = { version = "0.13.4", default-features = false, features = ["json", "http2", "charset", "system-proxy", "query", "form", "multipart"] }
 rodio = { version = "0.21.1", optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
 # `rc` so a snapshot can carry its cached-track list behind an `Arc`: the list
