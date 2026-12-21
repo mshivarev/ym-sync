@@ -5,7 +5,7 @@ exclude = ["crates/cloud"]
 members = ["crates/proto", "crates/room", "crates/relay", "crates/app", "crates/gui", "crates/android"]
 
 [workspace.package]
-version = "0.4.3"
+version = "0.4.4"
 edition = "2024"
 rust-version = "1.90"
 license = "GPL-3.0-only"

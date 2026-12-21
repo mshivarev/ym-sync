@@ -33,8 +33,7 @@
 //! the payload rather than throwing keeps the boundary to one shape and avoids
 //! raising Java exceptions from Rust.
 //!
-//! All of them take a session handle except `findRooms`, which is what you call
-//! before you know where to connect.
+//! Discovery and invitation handling also work before a session exists.
 //!
 //! `start` takes the app context as well: the audio backend reaches
 //! `android.media.AudioTrack` over JNI — see [`crate::install_android_context`].
@@ -82,6 +81,42 @@ fn read(env: &mut JNIEnv, value: &JString) -> Result<String, String> {
     env.get_string(value)
         .map(Into::into)
         .map_err(|err| format!("{err}"))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_mshiv_ymsync_Native_createInvite(
+    mut env: JNIEnv,
+    _class: JClass,
+    relay: JString,
+    room: JString,
+    password: JString,
+) -> jstring {
+    let result = (|| -> Result<_, String> {
+        let relay = read(&mut env, &relay)?;
+        let room = read(&mut env, &room)?;
+        let password = read(&mut env, &password)?;
+        ymsync::invite::create(&relay, &room, &password).map_err(String::from)
+    })();
+    let text = match result {
+        Ok(link) => ok(serde_json::json!({ "link": link })),
+        Err(err) => failed(err),
+    };
+    reply(&mut env, &text)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_mshiv_ymsync_Native_parseInvite(
+    mut env: JNIEnv,
+    _class: JClass,
+    link: JString,
+) -> jstring {
+    let text = match read(&mut env, &link)
+        .and_then(|link| ymsync::invite::parse(&link).map_err(String::from))
+    {
+        Ok(invite) => ok(serde_json::json!(invite)),
+        Err(err) => failed(err),
+    };
+    reply(&mut env, &text)
 }
 
 #[unsafe(no_mangle)]

@@ -10,4 +10,4 @@ publish.workspace = true
 # Cloudflare Worker, which builds it for wasm.
 [dependencies]
 tracing = "0.1.44"
-ymsync-proto = { version = "0.4.3", path = "../proto" }
+ymsync-proto = { version = "0.4.4", path = "../proto" }

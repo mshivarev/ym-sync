@@ -328,10 +328,12 @@
           <div id="hosting" class="chip hidden" title="комнату держит это устройство"></div>
           <div id="room-link" class="internet hidden">
             <span id="room-link-text"></span>
-            <button type="button" id="room-link-copy" class="chip-btn small">Копировать</button>
+            <button type="button" id="room-link-copy" class="chip-btn small">Копировать адрес</button>
+            <button type="button" id="room-invite" class="btn primary small">Пригласить</button>
           </div>
           <div id="internet" class="internet hidden">
             <span id="internet-text"></span>
+            <button type="button" id="internet-invite" class="btn primary small hidden">Пригласить через интернет</button>
             <button type="button" id="internet-action" class="chip-btn small hidden"></button>
           </div>
         </div>
@@ -370,7 +372,7 @@
 
         <div class="card">
           <h2>Комната в облаке</h2>
-          <p class="hint">Не нужно держать включённым ни ПК, ни телефон: комната живёт на облачном сервере. Создайте её и отправьте ссылку и пароль тем, кто будет слушать.</p>
+          <p class="hint">Не нужно держать включённым ни ПК, ни телефон: комната живёт на облачном сервере. Создайте её и нажмите «Пригласить», чтобы скопировать ссылку для друзей.</p>
           <label class="field-label">облачный сервер
             <input id="cloud-url" class="field" placeholder="https://ymsync.….workers.dev" title="адрес вашего облачного сервера ym-sync" />
           </label>
@@ -398,7 +400,7 @@
           <div class="card">
             <h2>Подключиться</h2>
             <label class="field-label">ссылка на комнату
-              <input id="relay" class="field" placeholder="https://…/r/… или ws://192.168.1.10:8787/r/home" title="ссылка, которую дал тот, кто создал комнату; пароль спрошу после" />
+              <input id="relay" class="field" placeholder="https://…/r/… или ws://192.168.1.10:8787/r/home" title="приглашение для автоматического входа или адрес комнаты" />
             </label>
             <select id="rooms" class="field rooms hidden" title="найденные в сети комнаты"></select>
             <div class="row">
@@ -578,6 +580,17 @@
       <div class="drop-sub">музыка попадёт в скачанное и в «Мне нравится», из видео возьму звук</div>
     </div>
   </div>
+
+  <dialog id="switch-room" class="edit-dialog">
+    <form method="dialog" class="edit-form">
+      <h2>Перейти в другую комнату?</h2>
+      <p class="hint" id="switch-hint"></p>
+      <div class="row edit-buttons">
+        <button value="cancel" class="btn" autofocus>Остаться</button>
+        <button value="join" class="btn primary">Перейти</button>
+      </div>
+    </form>
+  </dialog>
 
   <dialog id="pw-dialog" class="edit-dialog">
     <form method="dialog" class="edit-form" id="pw-form">

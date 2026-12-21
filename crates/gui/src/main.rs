@@ -488,11 +488,16 @@ async fn connect(
         }
         // The engine is already gone; this closes the ports it brought up — the
         // hosted relay, the file server — so the next connect can bind them again.
-        if let Some(session) = slot_for_watch.lock().await.take() {
-            let _ = session.shutdown().await;
+        // A manual disconnect has already taken its session. Never tear down
+        // the next room if its invitation was opened during shutdown.
+        let mut slot = slot_for_watch.lock().await;
+        if slot.as_ref().is_some_and(|s| snapshots.same_channel(&s.handle().subscribe())) {
+            if let Some(session) = slot.take() {
+                let _ = session.shutdown().await;
+            }
+            close_funnel(&app, &funnel_for_watch);
+            let _ = app.emit("closed", ());
         }
-        close_funnel(&app, &funnel_for_watch);
-        let _ = app.emit("closed", ());
     });
 
     *slot = Some(session);
@@ -1464,17 +1469,8 @@ fn fail<E: std::fmt::Display>(err: E) -> String {
 /// system, not only while this window has the focus. The volume keys are left
 /// to Windows: they are the system's volume, and taking them would be rude.
 fn media_keys() -> tauri::plugin::TauriPlugin<tauri::Wry> {
-    use tauri_plugin_global_shortcut::{Code, Shortcut, ShortcutState};
+    use tauri_plugin_global_shortcut::{Code, ShortcutState};
     tauri_plugin_global_shortcut::Builder::new()
-        .with_shortcuts([
-            Shortcut::new(None, Code::MediaPlayPause),
-            Shortcut::new(None, Code::MediaTrackNext),
-            Shortcut::new(None, Code::MediaTrackPrevious),
-        ])
-        .unwrap_or_else(|err| {
-            tracing::warn!("медиаклавиши не подключились: {err}");
-            tauri_plugin_global_shortcut::Builder::new()
-        })
         .with_handler(|app, shortcut, event| {
             if event.state() != ShortcutState::Pressed {
                 return;
@@ -1494,6 +1490,30 @@ fn media_keys() -> tauri::plugin::TauriPlugin<tauri::Wry> {
             });
         })
         .build()
+}
+
+// A launch may arrive before the webview has installed its listener. The
+// event only wakes it up; the actual credential is taken exactly once.
+struct PendingInvite(std::sync::Mutex<Option<String>>);
+
+#[tauri::command]
+fn take_invite(pending: State<'_, PendingInvite>) -> Option<String> {
+    pending.0.lock().expect("invitation mutex").take()
+}
+
+#[tauri::command]
+fn parse_invite(link: String) -> Result<ymsync::invite::Invitation, String> {
+    ymsync::invite::parse(&link).map_err(String::from)
+}
+
+#[tauri::command]
+fn create_invite(link: String, state: State<'_, AppState>) -> Result<String, String> {
+    let cfg = state.config();
+    ymsync::invite::create(&link, &cfg.room, &cfg.room_token).map_err(String::from)
+}
+
+fn launch_invite(args: impl IntoIterator<Item = String>) -> Option<String> {
+    args.into_iter().skip(1).find(|arg| arg.starts_with("ymsync://"))
 }
 
 fn main() {
@@ -1518,6 +1538,19 @@ fn main() {
     ymsync::player::set_output_device(&config.output_device);
 
     tauri::Builder::default()
+        .manage(PendingInvite(std::sync::Mutex::new(launch_invite(std::env::args()))))
+        .plugin(tauri_plugin_single_instance::init(|app, args, _| {
+            if let Some(link) = launch_invite(args) {
+                let pending = app.state::<PendingInvite>();
+                *pending.0.lock().expect("invitation mutex") = Some(link);
+                let _ = app.emit_to("main", "invitation", ());
+            }
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.show();
+                let _ = window.unminimize();
+                let _ = window.set_focus();
+            }
+        }))
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(media_keys())
         .setup(move |app| {
@@ -1533,10 +1566,21 @@ fn main() {
                 login: Default::default(),
                 installing: Default::default(),
             });
+            // Another player may own a media key. Register individually after
+            // plugin setup so that a conflict cannot block an invitation.
+            use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Shortcut};
+            for key in [Code::MediaPlayPause, Code::MediaTrackNext, Code::MediaTrackPrevious] {
+                if let Err(err) = app.global_shortcut().register(Shortcut::new(None, key)) {
+                    tracing::warn!("медиаклавиша {key:?} недоступна: {err}");
+                }
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             settings,
+            take_invite,
+            parse_invite,
+            create_invite,
             connect,
             save_token,
             disconnect,

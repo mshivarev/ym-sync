@@ -22,6 +22,9 @@ object Native {
      */
     external fun start(configJson: String, context: Any): String
 
+    external fun createInvite(relay: String, room: String, password: String): String
+    external fun parseInvite(link: String): String
+
     /** What to draw right now. Called on a timer. */
     external fun snapshot(handle: Long): String
 

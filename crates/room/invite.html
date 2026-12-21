@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex,nofollow">
+<title>Приглашение в ym-sync</title>
+<style>
+  * { box-sizing: border-box }
+  body { margin: 0; min-height: 100svh; display: grid; place-items: center;
+    background: #101114; color: #fafafa; font: 16px/1.5 system-ui,sans-serif }
+  main { padding: 32px; width: min(100%, 460px) }
+  b { color: #ffcf35; letter-spacing: .04em }
+  h1 { margin: 20px 0 8px; line-height: 1.16; font-size: 32px }
+  p { color: #b5b6bf }
+  a { color: inherit }
+  #open { display: block; background: #ffcf35; color: #171717; padding: 14px;
+    text-align: center; font-weight: 700; border-radius: 14px; text-decoration: none; margin: 24px 0 }
+  #download { display: inline-block; border: 1px solid #555964; padding: 10px 16px; border-radius: 12px; text-decoration: none }
+  #open[hidden] { display: none }
+</style>
+<main>
+  <b>ym-sync</b>
+  <h1>Вас пригласили слушать вместе</h1>
+  <p id="status">Нажмите «Открыть в ym-sync» и подтвердите переход, если браузер спросит.</p>
+  <a id="open" hidden>Открыть в ym-sync</a>
+  <p>Ещё нет приложения? Скачайте и установите ym-sync, затем снова откройте это приглашение.</p>
+  <a id="download" href="https://github.com/mshivarev/ym-sync/releases/latest" rel="noreferrer">Скачать ym-sync с GitHub</a>
+</main>
+<script>
+  const payload = location.hash.slice(1);
+  if (/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(payload) && payload.length <= 4096) {
+    const host = btoa(location.origin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    const open = document.getElementById("open");
+    open.href = "ymsync://join/v1/" + host + "/" + payload;
+    open.hidden = false;
+  } else {
+    document.getElementById("status").textContent = "Приглашение неполное. Попросите прислать ссылку ещё раз.";
+  }
+</script>
+</html>

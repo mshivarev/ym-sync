@@ -406,9 +406,25 @@ async fn serve(
     // A plain request for a track, rather than a player arriving.
     if let Some(head) = peek_head(&stream).await
         && !head.upgrade
-        && room_prefix_stripped(&head.path).starts_with("/via/")
     {
-        return carry(stream, head, &rooms, &token, &carrier).await;
+        if head.method == "GET" && head.path == "/invite" {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut stream = stream;
+            stream.read_exact(&mut vec![0; head.len]).await?;
+            let page = ymsync_room::INVITE_PAGE;
+            let headers = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\
+                 Content-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                page.len()
+            );
+            stream.write_all(headers.as_bytes()).await?;
+            stream.write_all(page.as_bytes()).await?;
+            stream.shutdown().await?;
+            return Ok(());
+        }
+        if room_prefix_stripped(&head.path).starts_with("/via/") {
+            return carry(stream, head, &rooms, &token, &carrier).await;
+        }
     }
 
     let ws = tokio_tungstenite::accept_async(stream)

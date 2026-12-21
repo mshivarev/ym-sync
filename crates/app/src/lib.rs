@@ -17,6 +17,7 @@ pub mod eq;
 pub mod funnel;
 pub mod history;
 pub mod import;
+pub mod invite;
 pub mod likes;
 pub mod link;
 pub mod net;

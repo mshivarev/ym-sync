@@ -67,6 +67,9 @@ fn split_path(path: &str) -> Option<(&str, &str)> {
 #[event(fetch)]
 async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
     let path = req.path();
+    if path == "/invite" && req.method() == Method::Get {
+        return Response::from_html(ymsync_room::INVITE_PAGE);
+    }
     if !path.starts_with("/r/") {
         return Response::ok("ym-sync: комнаты в облаке. Подключайтесь из приложения по ссылке на комнату.");
     }

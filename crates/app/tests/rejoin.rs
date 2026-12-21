@@ -215,3 +215,23 @@ async fn picking_up_an_unfed_wave_makes_it_fed_again() {
     assert_eq!(state.station.as_deref(), Some("wave"));
     relay.stop().await;
 }
+
+#[tokio::test]
+async fn invitation_serves_the_handoff_and_joins_the_existing_room() {
+    let mut server = ymsync_relay::bind("127.0.0.1:0", TOKEN).await.unwrap();
+    let address = format!("ws://{}", server.local_addr());
+    let (_host, _events) = connect(&address).await;
+    let web = ymsync::invite::create(&address, ROOM, TOKEN).unwrap();
+    let response = reqwest::Client::builder().no_proxy().build().unwrap()
+        .get(&web).send().await.unwrap();
+    assert!(response.status().is_success());
+    let page = response.text().await.unwrap();
+    assert!(page.contains("ymsync://join/v1/"));
+    assert!(!page.contains(TOKEN));
+    let invite = ymsync::invite::parse(&web).unwrap();
+    let room = ymsync::link::parse_link(&invite.relay).room.unwrap();
+    let (guest, _) = Link::connect(&invite.relay, &room, &invite.password, "guest", PROBE_EVERY)
+        .await.unwrap();
+    assert_eq!(guest.peers_at_join(), 2); // host and guest
+    server.stop().await;
+}

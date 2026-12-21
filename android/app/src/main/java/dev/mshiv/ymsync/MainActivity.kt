@@ -1,6 +1,7 @@
 package dev.mshiv.ymsync
 
 import android.Manifest
+import android.content.Intent
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -145,10 +146,36 @@ private const val LIVE_SEARCH_FROM = 3
 private const val TYPING_PAUSE_MS = 180L
 
 
+private class Invitation(val relay: String, val password: String)
+
+private fun parseInvitation(link: String): Invitation? =
+    when (val result = parseReply(Native.parseInvite(link))) {
+        is NativeResult.Failed -> {
+            SyncHolder.say(result.message)
+            null
+        }
+        is NativeResult.Ok -> Invitation(result.value.getString("relay"), result.value.getString("password"))
+    }
+
 class MainActivity : ComponentActivity() {
+    private var invitation by mutableStateOf<Invitation?>(null)
+
+    private fun acceptIntent(intent: Intent) {
+        if (intent.action != Intent.ACTION_VIEW || intent.scheme != "ymsync") return
+        val link = intent.dataString ?: return
+        setIntent(Intent(this, MainActivity::class.java))
+        invitation = parseInvitation(link)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        acceptIntent(intent)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val settings = Settings(this)
+        if (savedInstanceState == null) acceptIntent(intent)
         setContent {
             MaterialTheme(
                 colorScheme = darkColorScheme(
@@ -163,7 +190,9 @@ class MainActivity : ComponentActivity() {
                     outline = Surface3,
                 ),
             ) {
-                Surface(modifier = Modifier.fillMaxSize(), color = Bg) { App(settings) }
+                Surface(modifier = Modifier.fillMaxSize(), color = Bg) {
+                    App(settings, invitation) { invitation = null }
+                }
             }
         }
     }
@@ -281,7 +310,7 @@ private class Room(
 }
 
 @Composable
-private fun App(settings: Settings) {
+private fun App(settings: Settings, invitation: Invitation?, consumed: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
@@ -308,6 +337,38 @@ private fun App(settings: Settings) {
     var libraryTab by rememberSaveable { mutableStateOf(LibraryTab.ALL) }
     var library by remember { mutableStateOf<Library?>(null) }
     var likes by remember { mutableStateOf<Likes?>(null) }
+
+    fun join(invite: Invitation) {
+        consumed()
+        SyncService.join(context, settings, invite.relay, invite.password)
+    }
+
+    if (invitation != null) {
+        val current = snapshot?.hosting ?: settings.relay
+        val same = current.trimEnd('/').replaceFirst(Regex("^http"), "ws") == invitation.relay
+        if (!running || same) {
+            LaunchedEffect(invitation) {
+                if (running) {
+                    consumed()
+                    SyncHolder.say("Вы уже в этой комнате")
+                } else {
+                    join(invitation)
+                }
+            }
+        } else {
+            AlertDialog(
+                onDismissRequest = consumed,
+                title = { Text("Перейти в другую комнату?") },
+                text = {
+                    Text(if (snapshot?.hosting != null)
+                        "Вы держите комнату на телефоне. При переходе она закроется для всех участников."
+                    else "Вы выйдете из текущей комнаты и войдёте по приглашению.")
+                },
+                confirmButton = { TextButton(onClick = { join(invitation) }) { Text("Перейти") } },
+                dismissButton = { TextButton(onClick = consumed) { Text("Остаться") } },
+            )
+        }
+    }
 
     // A newer release on GitHub, asked about once per launch. Null when there is
     // none or GitHub could not be reached — either way nothing is shown.
@@ -1895,7 +1956,7 @@ private fun RoomScreen(
                 StatusLine(snapshot, message)
                 if (running) {
                     val link = snapshot?.hosting ?: settings.relay
-                    if (link.isNotBlank()) LinkRow(link)
+                    if (link.isNotBlank()) LinkRow(link, settings)
                 }
             }
         }
@@ -2073,6 +2134,7 @@ private data class Ask(val way: Way, val value: String, val error: String? = nul
  */
 @Composable
 private fun RoomCard(settings: Settings, onEnter: (Boolean) -> Unit) {
+    val context = LocalContext.current
     var relay by remember { mutableStateOf(settings.relay) }
     var cloudUrl by remember { mutableStateOf(settings.cloudUrl) }
     var searching by remember { mutableStateOf(false) }
@@ -2109,7 +2171,7 @@ private fun RoomCard(settings: Settings, onEnter: (Boolean) -> Unit) {
             Text("Комната в облаке", fontWeight = FontWeight.Bold, fontSize = 17.sp)
             Hint(
                 "Не нужно держать включённым ни ПК, ни телефон: комната живёт на облачном " +
-                    "сервере. Создайте её и отправьте ссылку и пароль тем, кто будет слушать.",
+                    "сервере. Создайте её и нажмите «Пригласить» на странице комнаты.",
             )
             Field(cloudUrl, { cloudUrl = it; settings.cloudUrl = it.trim() }, "облачный сервер")
             PrimaryButton("Создать комнату в облаке") {
@@ -2126,8 +2188,8 @@ private fun RoomCard(settings: Settings, onEnter: (Boolean) -> Unit) {
 
         Card {
             Text("Подключиться", fontWeight = FontWeight.Bold, fontSize = 17.sp)
-            Field(relay, { relay = it; settings.relay = it.trim() }, "ссылка на комнату")
-            Hint("Ссылку и пароль даёт тот, кто создал комнату.")
+            Field(relay, { relay = it }, "ссылка на комнату")
+            Hint("Вставьте приглашение для входа без пароля или обычный адрес комнаты.")
 
             // Fills the link in from the network, so nobody has to read an IP off
             // another screen and type it in.
@@ -2154,7 +2216,13 @@ private fun RoomCard(settings: Settings, onEnter: (Boolean) -> Unit) {
                 PrimaryButton("Подключиться") {
                     if (relay.isBlank()) {
                         SyncHolder.say("вставьте ссылку на комнату")
+                    } else if (relay.trim().startsWith("ymsync:") || relay.contains("/invite#")) {
+                        parseInvitation(relay.trim())?.let {
+                            relay = it.relay
+                            SyncService.join(context, settings, it.relay, it.password)
+                        }
                     } else {
+                        settings.relay = relay.trim()
                         asking = Ask(Way.JOIN, settings.password)
                     }
                 }
@@ -2219,8 +2287,8 @@ private fun PasswordDialog(ask: Ask, onDismiss: () -> Unit, onSubmit: (String) -
     var password by remember(ask) { mutableStateOf(ask.value) }
     val (title, hint, button) = when (ask.way) {
         Way.JOIN -> Triple("Пароль комнаты", "Его сообщает тот, кто дал ссылку.", "Войти")
-        Way.HOST -> Triple("Пароль для комнаты", "Его нужно будет сообщить тем, кто подключится по ссылке.", "Поднять комнату")
-        Way.CREATE -> Triple("Пароль для новой комнаты", "Отправьте его вместе со ссылкой тем, кто будет слушать.", "Создать")
+        Way.HOST -> Triple("Пароль для комнаты", "Приглашение включает пароль. Для входа по обычному адресу сообщите его отдельно.", "Поднять комнату")
+        Way.CREATE -> Triple("Пароль для новой комнаты", "Нажмите «Пригласить» в комнате.", "Создать")
     }
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -2246,25 +2314,42 @@ private fun PasswordDialog(ask: Ask, onDismiss: () -> Unit, onSubmit: (String) -
 
 /** The link to the room, to hand out with the password. */
 @Composable
-private fun LinkRow(link: String) {
+private fun LinkRow(link: String, settings: Settings) {
     val context = LocalContext.current
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        modifier = Modifier.padding(top = 6.dp),
-    ) {
-        Text(
-            "ссылка: $link",
-            color = Good,
-            style = MaterialTheme.typography.bodySmall,
-            modifier = Modifier.weight(1f),
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-        )
-        TextButton(onClick = {
-            val clipboard = context.getSystemService(android.content.ClipboardManager::class.java)
-            clipboard?.setPrimaryClip(android.content.ClipData.newPlainText("ym-sync", link))
-            SyncHolder.say("ссылка скопирована — отправьте её вместе с паролем")
-        }) { Text("Копировать", color = Accent) }
+    val externalRoom = link.startsWith("https://", ignoreCase = true) ||
+        link.startsWith("wss://", ignoreCase = true)
+    if (!externalRoom) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(top = 6.dp),
+        ) {
+            Text(
+                "ссылка: $link",
+                color = Good,
+                style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.weight(1f),
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            TextButton(onClick = {
+                val clipboard = context.getSystemService(android.content.ClipboardManager::class.java)
+                clipboard?.setPrimaryClip(android.content.ClipData.newPlainText("ym-sync", link))
+                SyncHolder.say("ссылка скопирована — отправьте её вместе с паролем")
+            }) { Text("Копировать адрес", color = Accent) }
+        }
+    }
+    PrimaryButton("Пригласить") {
+        when (val result = parseReply(Native.createInvite(link, settings.room, settings.password))) {
+            is NativeResult.Failed -> SyncHolder.say(result.message)
+            is NativeResult.Ok -> {
+                val invite = result.value.getString("link")
+                val send = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_TEXT, invite)
+                }
+                context.startActivity(Intent.createChooser(send, "Пригласить в комнату"))
+            }
+        }
     }
 }
 

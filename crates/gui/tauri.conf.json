@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "ym-sync",
-  "version": "0.4.3",
+  "version": "0.4.4",
   "identifier": "dev.mshiv.ymsync",
   "build": {
     "frontendDist": "ui"
@@ -29,6 +29,9 @@
     "icon": ["icons/32x32.png", "icons/128x128.png", "icons/icon.ico"]
   },
   "plugins": {
+    "deep-link": {
+      "desktop": { "schemes": ["ymsync"] }
+    },
     "updater": {
       "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDVFNkM4N0Y0RjUxM0E4MjgKUldRb3FCUDE5SWRzWGpNZFk5U2ljbjdwOFNoOFcvdDJWWGV2ejJuTDRpS01PNzNxQ3cyK1JuUFYK",
       "endpoints": [

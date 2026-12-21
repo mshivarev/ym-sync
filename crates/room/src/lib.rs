@@ -989,3 +989,6 @@ impl<O: Outbox> Room<O> {
         }
     }
 }
+
+/// Browser handoff shared by the local relay, Funnel and the cloud Worker.
+pub const INVITE_PAGE: &str = include_str!("../invite.html");

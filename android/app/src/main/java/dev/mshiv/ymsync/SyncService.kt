@@ -13,6 +13,7 @@ import android.media.session.PlaybackState
 import android.net.wifi.WifiManager
 import android.os.IBinder
 import android.os.PowerManager
+import org.json.JSONObject
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -70,7 +71,8 @@ class SyncService : Service() {
                 val config = intent.getStringExtra(EXTRA_CONFIG)
                 if (config != null) {
                     startForeground(NOTIFICATION_ID, notification("подключаюсь…"))
-                    startSync(config, intent.getBooleanExtra(EXTRA_HOST, false))
+                    startSync(config, intent.getBooleanExtra(EXTRA_HOST, false),
+                        intent.getBooleanExtra(EXTRA_INVITE, false))
                 }
             }
             ACTION_STOP -> stopSync()
@@ -91,15 +93,33 @@ class SyncService : Service() {
         super.onDestroy()
     }
 
-    private fun startSync(configJson: String, hosting: Boolean) {
-        if (SyncHolder.handle != 0L) return
-        acquireLocks(hosting)
+    private var connecting = false
+
+    private fun startSync(configJson: String, hosting: Boolean, invited: Boolean) {
+        if (connecting) {
+            SyncHolder.say("Подключение уже идёт. Дождитесь его завершения.")
+            return
+        }
+        val previous = SyncHolder.handle
+        if (previous != 0L && !invited) return
+        connecting = true
         scope.launch {
             SyncHolder.say("подключаюсь…")
+            if (previous != 0L) {
+                pollJob?.cancel()
+                SyncHolder.onStopped()
+                releaseLocks()
+                shown = null
+                metadataFor = null
+                session?.setMetadata(null)
+                withContext(Dispatchers.IO) { Native.stop(previous) }
+            }
+            acquireLocks(hosting)
             // Opens the audio device and dials the room, so not on the main thread.
             val reply = withContext(Dispatchers.IO) {
                 parseReply(Native.start(configJson, applicationContext))
             }
+            connecting = false
             when (reply) {
                 is NativeResult.Failed -> {
                     SyncHolder.say(reply.message)
@@ -107,6 +127,14 @@ class SyncService : Service() {
                     stopSelf()
                 }
                 is NativeResult.Ok -> {
+                    // Only remember an external link once its relay accepted us.
+                    if (invited) {
+                        val config = JSONObject(configJson)
+                        Settings(this@SyncService).apply {
+                            relay = config.getString("relay")
+                            password = config.getString("room_token")
+                        }
+                    }
                     SyncHolder.onStarted(reply.value.optLong("handle"))
                     SyncHolder.say(null)
                     startPolling()
@@ -445,6 +473,19 @@ class SyncService : Service() {
         private const val ACTION_LIKE = "dev.mshiv.ymsync.LIKE"
         private const val EXTRA_CONFIG = "config"
         private const val EXTRA_HOST = "host"
+        private const val EXTRA_INVITE = "invite"
+
+        fun join(context: Context, settings: Settings, relay: String, password: String) {
+            val config = JSONObject(settings.configJson(host = false))
+                .put("relay", relay)
+                .put("room_token", password)
+            val intent = Intent(context, SyncService::class.java).apply {
+                action = ACTION_START
+                putExtra(EXTRA_CONFIG, config.toString())
+                putExtra(EXTRA_INVITE, true)
+            }
+            context.startForegroundService(intent)
+        }
 
         /** Joins a room, or holds it on this phone when `host` is set. */
         fun start(context: Context, configJson: String, host: Boolean) {

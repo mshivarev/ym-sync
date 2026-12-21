@@ -279,6 +279,16 @@ let savedRoom = "home";
 let savedPassword = "";
 /// The link the room was entered by, to hand out.
 let currentLink = "";
+let internetLink = "";
+
+function renderRoomLinks() {
+  const externalRoom = /^(?:https|wss):\/\//i.test(currentLink);
+  const showLocal = Boolean(currentLink && !internetLink && !externalRoom);
+  ui.roomLink.classList.toggle("hidden", !currentLink || Boolean(internetLink));
+  ui.roomLinkText.classList.toggle("hidden", !showLocal);
+  ui.roomLinkCopy.classList.toggle("hidden", !showLocal);
+  ui.roomLinkText.textContent = showLocal ? "ссылка для друзей: " + currentLink : "";
+}
 
 /// A link to a room at a relay's or a cloud server's address.
 function linkTo(base, room) {
@@ -1903,9 +1913,7 @@ function render(snapshot) {
   } else {
     ui.hosting.classList.add("hidden");
   }
-  // The link to hand out, with the password, to whoever should listen.
-  ui.roomLink.classList.toggle("hidden", !currentLink);
-  ui.roomLinkText.textContent = currentLink ? `ссылка для друзей: ${currentLink}` : "";
+  renderRoomLinks();
 
   // The station is a room-wide setting, but only its feeder can refill it, so
   // say which of the two we are looking at.
@@ -2494,8 +2502,11 @@ document.addEventListener("keydown", (event) => {
 });
 
 /// Joins a room, or holds it here. The two buttons differ only in `host`.
-async function enter(button, host, { creating = false } = {}) {
+async function enter(button, host, { creating = false, invitation = null } = {}) {
   const link = ui.relay.value.trim();
+  if (!host && !invitation && (link.startsWith("ymsync:") || link.includes("/invite#"))) {
+    return openInvite(link);
+  }
   if (!host && !link) {
     toast("вставьте ссылку на комнату");
     ui.relay.focus();
@@ -2505,18 +2516,18 @@ async function enter(button, host, { creating = false } = {}) {
   // After a refusal the window shows what was typed, so a typo can be fixed.
   let typed = null;
   for (;;) {
-    const password = await askPassword(
+    const password = invitation?.password ?? await askPassword(
       host
         ? {
             title: "Пароль для комнаты",
-            hint: "Его нужно будет сообщить тем, кто подключится по ссылке.",
+            hint: "Для входа по обычному адресу нужен пароль. Кнопка «Пригласить» включает его в ссылку.",
             value: savedPassword || newPassword(),
             button: "Поднять комнату",
           }
         : creating
           ? {
               title: "Пароль для новой комнаты",
-              hint: "Отправьте его вместе со ссылкой тем, кто будет слушать.",
+              hint: "После создания нажмите «Пригласить», чтобы отправить ссылку с паролем.",
               value: typed ?? newPassword(),
               button: "Создать",
               error,
@@ -2566,6 +2577,7 @@ async function enter(button, host, { creating = false } = {}) {
     }
     setConnected(false);
     if (!host && wrongPassword(failure)) {
+      invitation = null;
       error = "Неверный пароль — проверьте и попробуйте ещё раз.";
       continue;
     }
@@ -2626,6 +2638,53 @@ listen("cloud-deploy", (event) => {
       failed: `Не вышло: ${step.message}`,
     }[step.state] ?? "";
 }).catch(() => {});
+
+async function copyInvite(link) {
+  const invite = await call("create_invite", { link });
+  if (!invite) return;
+  try {
+    await navigator.clipboard.writeText(invite);
+    toast("Приглашение скопировано.");
+  } catch {
+    toast("Не удалось скопировать приглашение. Попробуйте ещё раз.");
+  }
+}
+
+el("room-invite").addEventListener("click", () => copyInvite(currentLink));
+
+async function openInvite(link) {
+  const invitation = await call("parse_invite", { link });
+  if (!invitation) return;
+  if (raising) await raising;
+  if (ui.pwDialog.open) ui.pwCancel.click();
+  if (connected) {
+    const same = [currentLink, internetLink].some((address) =>
+      address.replace(/^http/, "ws").replace(/\/$/, "") === invitation.relay);
+    if (same) return toast("Вы уже в этой комнате");
+    const dialog = el("switch-room");
+    el("switch-hint").textContent = latest?.hosting
+      ? "Вы держите комнату на этом ПК. При переходе она закроется для всех участников."
+      : "Вы выйдете из текущей комнаты и войдёте по приглашению.";
+    dialog.returnValue = "";
+    dialog.showModal();
+    await new Promise((resolve) => dialog.addEventListener("close", resolve, { once: true }));
+    if (dialog.returnValue !== "join") return;
+    if (!(await attempt("disconnect"))) return;
+    setConnected(false);
+  }
+  ui.relay.value = invitation.relay;
+  showView("room");
+  await enter(ui.connect, false, { invitation });
+}
+
+// Serialize launches, including double-clicks during the first handshake.
+let invites = Promise.resolve();
+function receiveInvite() {
+  invites = invites.then(async () => {
+    const link = await call("take_invite");
+    if (link) await openInvite(link);
+  }).catch(() => toast("Не удалось открыть приглашение"));
+}
 
 ui.roomLinkCopy.addEventListener("click", async () => {
   try {
@@ -3048,6 +3107,8 @@ ui.update.addEventListener("click", async () => {
     : settings.relay || "не подключено";
 
   fillSettings(settings);
+  await listen("invitation", receiveInvite).catch(() => toast("Не удалось включить приём приглашений"));
+  receiveInvite();
   cacheDir = settings.cache_dir;
   cacheLimit = settings.cache_limit_bytes;
   autoCache = settings.auto_cache;
@@ -3088,12 +3149,16 @@ let internetAction = null;
 /// Where the tunnel stood when last drawn, so a Tailscale that has just become
 /// usable can bring it up.
 let internetKind = "stopped";
+el("internet-invite").addEventListener("click", () => copyInvite(internetLink));
 
 /// Draws where Tailscale Funnel stands: opening, waiting for a yes on
 /// Tailscale's page, the address to hand out, or why it did not work.
 function renderInternet(state) {
   const kind = state?.state ?? "stopped";
   internetKind = kind;
+  internetLink = kind === "ready" ? state.url : "";
+  renderRoomLinks();
+  el("internet-invite").classList.toggle("hidden", !internetLink);
   ui.internet.classList.toggle("hidden", kind === "stopped");
   ui.internet.className = `internet ${kind}${kind === "stopped" ? " hidden" : ""}`;
   internetAction = null;
