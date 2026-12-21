@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex,nofollow">
+<title>РџСЂРёРіР»Р°С€РµРЅРёРµ РІ ym-sync</title>
+<style>
+  * { box-sizing: border-box }
+  body { margin: 0; min-height: 100svh; display: grid; place-items: center;
+    background: #101114; color: #fafafa; font: 16px/1.5 system-ui,sans-serif }
+  main { padding: 32px; width: min(100%, 460px) }
+  b { color: #ffcf35; letter-spacing: .04em }
+  h1 { margin: 20px 0 8px; line-height: 1.16; font-size: 32px }
+  p { color: #b5b6bf }
+  a { color: inherit }
+  #open { display: block; background: #ffcf35; color: #171717; padding: 14px;
+    text-align: center; font-weight: 700; border-radius: 14px; text-decoration: none; margin: 24px 0 }
+  #download { display: inline-block; border: 1px solid #555964; padding: 10px 16px; border-radius: 12px; text-decoration: none }
+  #open[hidden] { display: none }
+</style>
+<main>
+  <b>ym-sync</b>
+  <h1>Р’Р°СЃ РїСЂРёРіР»Р°СЃРёР»Рё СЃР»СѓС€Р°С‚СЊ РІРјРµСЃС‚Рµ</h1>
+  <p id="status">РќР°Р¶РјРёС‚Рµ В«РћС‚РєСЂС‹С‚СЊ РІ ym-syncВ» Рё РїРѕРґС‚РІРµСЂРґРёС‚Рµ РїРµСЂРµС…РѕРґ, РµСЃР»Рё Р±СЂР°СѓР·РµСЂ СЃРїСЂРѕСЃРёС‚.</p>
+  <a id="open" hidden>РћС‚РєСЂС‹С‚СЊ РІ ym-sync</a>
+  <p>Р•С‰С‘ РЅРµС‚ РїСЂРёР»РѕР¶РµРЅРёСЏ? РЎРєР°С‡Р°Р№С‚Рµ Рё СѓСЃС‚Р°РЅРѕРІРёС‚Рµ ym-sync, Р·Р°С‚РµРј СЃРЅРѕРІР° РѕС‚РєСЂРѕР№С‚Рµ СЌС‚Рѕ РїСЂРёРіР»Р°С€РµРЅРёРµ.</p>
+  <a id="download" href="https://github.com/mshivarev/ym-sync/releases/latest" rel="noreferrer">РЎРєР°С‡Р°С‚СЊ ym-sync СЃ GitHub</a>
+</main>
+<script>
+  try {
+    const fragment = location.hash.slice(1);
+    if (fragment.length > 4608) throw new Error();
+    const hosted = location.hostname === "mshivarev.github.io";
+    const encode = (s) => btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    let host = encode(location.origin);
+    let payload = fragment;
+    if (hosted) {
+      const parts = fragment.split("/");
+      if (parts.length !== 2 || !/^[A-Za-z0-9_-]+$/.test(parts[0])) throw new Error();
+      [host, payload] = parts;
+      const decoded = atob(host.replace(/-/g, "+").replace(/_/g, "/"));
+      const origin = new URL(decoded);
+      if (!["http:", "https:"].includes(origin.protocol) || origin.origin !== decoded) throw new Error();
+    }
+    if (!/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(payload)) throw new Error();
+    const open = document.getElementById("open");
+    open.href = "ymsync://join/v1/" + host + "/" + payload;
+    open.hidden = false;
+  } catch {
+    document.getElementById("status").textContent = "Приглашение неполное. Попросите прислать ссылку ещё раз.";
+  }
+</script>
+</html>
