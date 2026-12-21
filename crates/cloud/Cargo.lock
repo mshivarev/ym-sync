@@ -828,7 +828,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "ymsync-cloud"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "futures-channel",
  "futures-util",
@@ -844,7 +844,7 @@ dependencies = [
 
 [[package]]
 name = "ymsync-proto"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "js-sys",
  "serde",
@@ -853,7 +853,7 @@ dependencies = [
 
 [[package]]
 name = "ymsync-room"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "tracing",
  "ymsync-proto",

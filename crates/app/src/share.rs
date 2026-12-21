@@ -400,6 +400,7 @@ async fn write_all(stream: &mut TcpStream, bytes: &[u8]) -> Result<()> {
 /// peer on the same network answers immediately or not at all.
 pub fn client() -> Result<reqwest::Client> {
     crate::api::client_builder()
+        .dns_resolver(std::sync::Arc::new(crate::transport::RoomDns))
         .connect_timeout(PEER_CONNECT_TIMEOUT)
         .timeout(PEER_TOTAL_TIMEOUT)
         .build()
@@ -435,7 +436,7 @@ pub async fn upload_to_relay(
 
     let (mut ws, _) = tokio::time::timeout(
         Duration::from_secs(10),
-        tokio_tungstenite::connect_async(relay_url),
+        crate::transport::connect(relay_url),
     )
     .await
     .context("релей не ответил")?

@@ -2504,7 +2504,7 @@ document.addEventListener("keydown", (event) => {
 /// Joins a room, or holds it here. The two buttons differ only in `host`.
 async function enter(button, host, { creating = false, invitation = null } = {}) {
   const link = ui.relay.value.trim();
-  if (!host && !invitation && (link.startsWith("ymsync:") || link.includes("/invite#"))) {
+  if (!host && !invitation && (link.startsWith("ymsync:") || /\/invite\/?#/.test(link))) {
     return openInvite(link);
   }
   if (!host && !link) {

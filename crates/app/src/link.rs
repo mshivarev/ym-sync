@@ -105,7 +105,7 @@ impl Link {
     ) -> Result<(Self, mpsc::UnboundedReceiver<Event>)> {
         let address = parse_link(relay).address;
         let (ws, _response) =
-            tokio::time::timeout(HANDSHAKE_TIMEOUT, tokio_tungstenite::connect_async(address.as_str()))
+            tokio::time::timeout(HANDSHAKE_TIMEOUT, crate::transport::connect(address.as_str()))
                 .await
                 .map_err(|_| anyhow!("релей {relay} не ответил за {HANDSHAKE_TIMEOUT:?}"))?
                 .with_context(|| format!("connecting to the relay at {relay}"))?;

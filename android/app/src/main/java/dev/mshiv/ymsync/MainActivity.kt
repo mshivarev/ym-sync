@@ -2216,7 +2216,7 @@ private fun RoomCard(settings: Settings, onEnter: (Boolean) -> Unit) {
                 PrimaryButton("Подключиться") {
                     if (relay.isBlank()) {
                         SyncHolder.say("вставьте ссылку на комнату")
-                    } else if (relay.trim().startsWith("ymsync:") || relay.contains("/invite#")) {
+                    } else if (relay.trim().startsWith("ymsync:") || Regex("/invite/?#").containsMatchIn(relay)) {
                         parseInvitation(relay.trim())?.let {
                             relay = it.relay
                             SyncService.join(context, settings, it.relay, it.password)

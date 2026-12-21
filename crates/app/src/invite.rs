@@ -1,6 +1,7 @@
 //! An invitation is a bearer credential. Only the fragment contains the room
 //! and password, so neither the HTTP request nor a link preview includes them.
-//! The handoff page supplies its own origin, never a redirect from the fragment.
+//! Public invitations can use the project page, which carries the relay origin
+//! in the fragment as well. The page never sends credentials over HTTP.
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use reqwest::Url;
 use serde::Serialize;
@@ -8,6 +9,7 @@ use serde::Serialize;
 use crate::link::{link_to, parse_link};
 
 const PREFIX: &str = "ymsync://join/v1/";
+const PAGE: &str = "https://mshivarev.github.io/ym-sync/invite/";
 const INVALID: &str = "Недействительное приглашение в комнату";
 const MAX_LEN: usize = 4096;
 
@@ -56,11 +58,14 @@ pub fn create(link: &str, fallback: &str, password: &str) -> Result<String, &'st
         return Err(INVALID);
     }
     let base = origin(&url.origin().ascii_serialization().replacen("ws", "http", 1))?;
-    let invite = format!(
-        "{base}/invite#{}.{}",
-        B64.encode(room),
-        B64.encode(password.trim())
-    );
+    let payload = format!("{}.{}", B64.encode(room), B64.encode(password.trim()));
+    let invite = if url.scheme() == "wss"
+        && url.host_str().is_some_and(|host| host.to_ascii_lowercase().ends_with(".ts.net"))
+    {
+        format!("{PAGE}#{}/{payload}", B64.encode(&base))
+    } else {
+        format!("{base}/invite#{payload}")
+    };
     if invite.len() > MAX_LEN {
         return Err(INVALID);
     }
@@ -79,6 +84,9 @@ pub fn parse(value: &str) -> Result<Invitation, &'static str> {
         return Err(INVALID);
     }
     let (base, payload) = if let Some(path) = value.strip_prefix(PREFIX) {
+        let (host, payload) = path.split_once('/').ok_or(INVALID)?;
+        (origin(&decode(host)?)?, payload)
+    } else if let Some(path) = value.strip_prefix(&format!("{PAGE}#")) {
         let (host, payload) = path.split_once('/').ok_or(INVALID)?;
         (origin(&decode(host)?)?, payload)
     } else {
@@ -108,8 +116,12 @@ mod tests {
         ] {
             let link = link_to(host, "Кино / 100% 🎵");
             let web = create(&link, "unused", "пароль#? /+%").unwrap();
-            let (base, payload) = web.split_once("/invite#").unwrap();
-            let deep = format!("{PREFIX}{}/{payload}", B64.encode(base));
+            let deep = if let Some(payload) = web.strip_prefix(&format!("{PAGE}#")) {
+                format!("{PREFIX}{payload}")
+            } else {
+                let (base, payload) = web.split_once("/invite#").unwrap();
+                format!("{PREFIX}{}/{payload}", B64.encode(base))
+            };
             for input in [&web, &deep] {
                 let invite = parse(input).unwrap();
                 assert_eq!(invite.relay, parse_link(&link).address);

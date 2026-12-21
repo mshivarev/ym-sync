@@ -26,6 +26,7 @@ pub mod playlists;
 pub mod session;
 pub mod share;
 pub mod stream;
+mod transport;
 
 /// The desktop audio backend. Absent on Android, where ExoPlayer plays instead
 /// and `rodio`/`cpal` would only be dead weight.
